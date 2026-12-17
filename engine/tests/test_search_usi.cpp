@@ -376,3 +376,26 @@ TEST(SearcherTest, MctsFindsLegalMoveAndMateIn1) {
     EXPECT_GT(res.score, 500);
 }
 
+TEST(SearcherTest, MctsRespectsMovetimeAndRunsFast) {
+    auto searcher = create_searcher("mcts");
+    auto eval = create_evaluator("pst");
+    ASSERT_NE(searcher, nullptr);
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_startpos(st));
+
+    SearchLimits limits;
+    limits.movetime_ms = 200;
+    SearchConfig cfg;
+    std::atomic<bool> stop{false};
+
+    SearchResult res = searcher->search(pos, *eval, limits, cfg, stop, nullptr);
+    EXPECT_FALSE(res.best_move.is_none());
+    EXPECT_TRUE(is_legal_move(pos, res.best_move));
+    // Must stay strictly within movetime budget (with small scheduler tolerance)
+    EXPECT_LE(res.time_ms, 230);
+    // Should easily exceed 20,000 simulations in 200ms (>100k sims/sec)
+    EXPECT_GT(res.nodes, 20000ULL);
+}
+
