@@ -1,0 +1,57 @@
+#pragma once
+
+#include "shogi/core/position.hpp"
+#include "shogi/core/types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace shogi {
+
+// Maximum legal moves in any reachable Shogi position is 593.
+inline constexpr size_t MAX_MOVES = 600;
+
+class MoveList {
+public:
+    MoveList() : size_(0) {}
+
+    void clear() { size_ = 0; }
+    void push(Move m) { moves_[size_++] = m; }
+
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+
+    Move operator[](size_t i) const { return moves_[i]; }
+    Move* begin() { return moves_; }
+    Move* end() { return moves_ + size_; }
+    const Move* begin() const { return moves_; }
+    const Move* end() const { return moves_ + size_; }
+
+    bool contains(Move m) const {
+        for (size_t i = 0; i < size_; ++i) {
+            if (moves_[i] == m) return true;
+        }
+        return false;
+    }
+
+private:
+    Move moves_[MAX_MOVES];
+    size_t size_;
+};
+
+// Generate all strictly legal moves for pos.side_to_move().
+// Enforces: check evasion, pins, king safety, mandatory promotion,
+//           nifu (two pawns on a file), dead-rank drops, and uchifuzume (pawn drop mate).
+void generate_legal(const Position& pos, MoveList& list);
+
+// Check whether a given move is strictly legal in pos.
+bool is_legal_move(const Position& pos, Move m);
+
+// Perft: count total leaf nodes at given depth.
+uint64_t perft(Position& pos, int depth);
+
+// Perft divide: return (move, subtree node count) for every legal root move.
+std::vector<std::pair<Move, uint64_t>> perft_divide(Position& pos, int depth);
+
+} // namespace shogi
