@@ -23,7 +23,7 @@
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
-  - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
+  - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（序盤ランダム手数ゆらぎ＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
   - `train-nnue`: 仮想ファクタライザ（`W_global + W_bucket`）付きマルチスレッド C++ AdamW トレーナーによる量子化融合 `.nnue`（`SHOGINN3` 形式）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力
@@ -52,7 +52,7 @@ shogi_ai/
 │   │   ├── learn/              # trainer (selfplay / NNUE training)
 │   │   └── usi/                # usi_engine
 │   ├── src/                    # 各モジュール実装・main.cpp
-│   └── tests/                  # GoogleTest 単体テスト (29テスト全合格)
+│   └── tests/                  # GoogleTest 単体テスト (34テスト全合格)
 ├── tools/shogi_lab/            # Python USI / 自動対局 / SPRT / ベンチ / KIF / CUI / PyTorch NNUE
 ├── data/
 │   ├── openings/               # 検証済み12戦型バランス開始局面集 (basic_openings.sfen)
@@ -147,9 +147,9 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（250ms/局面）:**
   - `AlphaBeta`（1T）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（1T）+ `int8` AVX-VNNI King-Bucket NNUE 第2世代 (`shogi_v4_gen2.nnue`): **約 2.76〜2.83M NPS（終盤最大 4.42M NPS）** / 平均到達深さ **8.90** / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（**8T Lazy SMP**）+ `shogi_v4_gen2.nnue`: **約 16.95M NPS（+514.7%・最大 28.37M NPS）** / 平均到達深さ **9.40**
-  - `AlphaBeta`（**16T Lazy SMP**）+ `shogi_v4_gen2.nnue`: **約 21.84M NPS（+691.8%・最大 35.54M NPS）**
+  - `AlphaBeta`（1T）+ `int8` AVX-VNNI King-Bucket NNUE 第4世代 (`shogi_v6_gen4.nnue`): **約 3.02M NPS（終盤最大 4.59M NPS）** / 平均到達深さ **9.00** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（**8T Lazy SMP**）+ `shogi_v6_gen4.nnue`: **約 14.87〜16.95M NPS（終盤・戦術 21.17〜28.37M NPS）** / 平均到達深さ **9.10〜9.40**
+  - `AlphaBeta`（**16T Lazy SMP**）+ `SHOGINN3 NNUE`: **約 21.84M NPS（+691.8%・最大 35.54M NPS）**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
 - **強さ検証（12戦型ペア開始局面）:**
   - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
@@ -157,7 +157,10 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `NNUE 第1世代 (shogi_v3_kb.nnue, 53万局面)` vs `PST`（100ms/手・48局）: **+29 -19 =0（60.4%、+73.5 Elo）**
   - `NNUE 第2世代 (shogi_v4_gen2.nnue, 126万局面)` vs `NNUE 第1世代`（100ms/手・48局）: **+39 -7 =2（83.3%、+279.6 ± 144.0 Elo、SPRT `H1_ACCEPTED`）**
   - `NNUE 第2世代 (shogi_v4_gen2.nnue)` vs `PST`（100ms/手・24局）: **+17 -7 =0（70.8%、+154.1 Elo）**
-  - **`Lazy SMP 8スレッド` vs `1スレッド`（`shogi_v4_gen2.nnue`・100ms/手）: +9 -0 =0（100%、SPRT `LLR=+4.64 → H1_ACCEPTED`）**
+  - `NNUE 第3世代 (shogi_v5_gen3.nnue, +1.5万局@7kノード)` vs `NNUE 第2世代`（100ms/手）: **+16 -4 =1（78.6%、+225.7 Elo、開幕10連勝で SPRT `LLR=+2.99` 到達）**
+  - **`NNUE 第4世代 (shogi_v6_gen4.nnue, +1.5万局@8kノード / 直近2世代188万局面)` vs `NNUE 第3世代`（100ms/手・96局）: +61 -33 =2（64.6%、+104.4 ± 73.2 Elo）**
+  - **`NNUE 第4世代 (shogi_v6_gen4.nnue)` vs `PST`（100ms/手・24局）: +22 -2 =0（91.7%、+416.6 Elo）**
+  - **`Lazy SMP 8スレッド` vs `1スレッド`（100ms/手）: +9 -0 =0（100%、SPRT `LLR=+4.64 → H1_ACCEPTED`）**
 
 ---
 

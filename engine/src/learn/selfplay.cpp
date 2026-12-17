@@ -85,6 +85,10 @@ SelfPlayStats run_selfplay(const SelfPlayConfig& cfg) {
             int black_outcome = 0;
             int adjudicate_streak = 0;
             int adjudicate_sign = 0;
+            const int min_rp = std::max(0, cfg.random_plies - 2);
+            const int max_rp = cfg.random_plies + 4;
+            std::uniform_int_distribution<int> rp_dist(min_rp, max_rp);
+            const int game_random_plies = (cfg.random_plies > 0) ? rp_dist(rng) : 0;
 
             for (int ply = 0; ply < cfg.max_plies; ++ply) {
                 MoveList legal;
@@ -108,7 +112,7 @@ SelfPlayStats run_selfplay(const SelfPlayConfig& cfg) {
 
                 Move chosen = Move::none();
 
-                if (ply < cfg.random_plies) {
+                if (ply < game_random_plies) {
                     std::uniform_int_distribution<size_t> dist(0, legal.size() - 1);
                     chosen = legal[dist(rng)];
                 } else {
