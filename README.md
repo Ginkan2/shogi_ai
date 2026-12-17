@@ -146,12 +146,14 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（シングルスレッド / 250ms）:**
   - `AlphaBeta`（探索強化パック適用）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta` + **`int8` AVX-VNNI King-Bucket NNUE (`SHOGINN3`)**: **約 2.68M NPS（最大 3.87M NPS、旧 float32 比 +143.5%）** / 平均到達深さ **8.70（+3.60 手・初期局面 depth 13）**
+  - `AlphaBeta` + **`int8` AVX-VNNI King-Bucket NNUE 第2世代 (`shogi_v4_gen2.nnue`)**: **約 2.83M NPS（終盤最大 4.42M NPS）** / 平均到達深さ **8.90**（sel **15.90**） / 戦術・詰み **4/4 (100%)**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
 - **強さ検証（12戦型ペア開始局面・12並列）:**
   - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
   - `探索強化パック (SEE + 1手詰み + RFP/Futility/LMP)` ON vs OFF（100ms/手・48局）: **+34 -12 =2（72.9%、+172.0 ± 114.0 Elo）**
-  - **`NNUE_v3_KB (SHOGINN3, 10,000局自己対局学習)` vs `PST`（同一実時間 100ms/手・48局）: +29 -19 =0（60.4%、+73.5 Elo）**
+  - `NNUE 第1世代 (shogi_v3_kb.nnue, 53万局面)` vs `PST`（100ms/手・48局）: **+29 -19 =0（60.4%、+73.5 Elo）**
+  - **`NNUE 第2世代 (shogi_v4_gen2.nnue, 126万局面)` vs `NNUE 第1世代`（100ms/手・48局）: +39 -7 =2（83.3%、+279.6 ± 144.0 Elo、SPRT `H1_ACCEPTED`）**
+  - **`NNUE 第2世代 (shogi_v4_gen2.nnue)` vs `PST`（100ms/手・24局）: +17 -7 =0（70.8%、+154.1 Elo）**
 
 ---
 

@@ -346,6 +346,11 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     const int batches_per_epoch = std::max(1, static_cast<int>((train_n + cfg.batch_size - 1) / cfg.batch_size));
     const int total_steps = cfg.epochs * batches_per_epoch;
 
+    FloatWeights best_w = w;
+    float best_val_loss = 1e9f;
+    float best_val_mae = 0.0f;
+    int best_epoch = 0;
+
     for (int epoch = 1; epoch <= cfg.epochs; ++epoch) {
         std::shuffle(order.begin(), order.end(), rng);
         double train_loss_sum = 0.0;
@@ -399,13 +404,31 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                                      ? static_cast<float>(val_mae_sum / static_cast<double>(stats.val_samples))
                                      : 0.0f;
 
+        const bool improved = (stats.final_val_loss < best_val_loss);
+        if (improved) {
+            best_val_loss = stats.final_val_loss;
+            best_val_mae = stats.final_val_mae_cp;
+            best_epoch = epoch;
+            best_w = w;
+        }
+
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::cout << "[Epoch " << std::setw(2) << epoch << "/" << cfg.epochs << "] "
                   << "train_loss=" << std::fixed << std::setprecision(5) << stats.final_train_loss
                   << " | val_loss=" << stats.final_val_loss
                   << " | val_mae=" << std::setprecision(1) << stats.final_val_mae_cp << " cp"
+                  << (improved ? " *best*" : "")
                   << " | " << sec << "s\n"
                   << std::flush;
+    }
+
+    if (best_epoch > 0) {
+        w = best_w;
+        stats.final_val_loss = best_val_loss;
+        stats.final_val_mae_cp = best_val_mae;
+        std::cout << "[TrainNNUE-v3] Exporting best checkpoint from epoch " << best_epoch
+                  << " (val_loss=" << std::fixed << std::setprecision(5) << best_val_loss
+                  << ", val_mae=" << std::setprecision(1) << best_val_mae << " cp)\n" << std::flush;
     }
 
     // Fuse Virtual Factorizer (w_global + w_bucket) and quantize to pure-integer SHOGINN3 format
