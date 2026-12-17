@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,7 @@ struct NnueNetwork {
 class NnueEvaluator final : public IEvaluator {
 public:
     NnueEvaluator();
+    explicit NnueEvaluator(std::shared_ptr<const NnueNetwork> shared_net);
 
     std::string_view name() const override { return "nnue"; }
     Score evaluate(const Position& pos) const override;
@@ -76,7 +78,8 @@ public:
     void on_undo_move(const Position& pos, Move m) override;
 
     bool load_weights(const std::string& path) override;
-    bool is_loaded() const { return net_.loaded; }
+    bool is_loaded() const { return net_ && net_->loaded; }
+    std::unique_ptr<IEvaluator> clone() const override;
 
     // Exposed for unit testing exact AVX2/VNNI vs scalar parity
     Score forward_scalar_debug(const Position& pos) const;
@@ -94,7 +97,7 @@ private:
     void sub_feature(int16_t* acc, int feat_idx) const;
     Score forward_from_accumulator(const Accumulator& acc, Color side_to_move) const;
 
-    NnueNetwork net_;
+    std::shared_ptr<const NnueNetwork> net_;
     static constexpr int STACK_SIZE = 256;
     std::vector<Accumulator> stack_;
     int top_ = -1;

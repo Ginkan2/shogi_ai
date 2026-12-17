@@ -16,6 +16,9 @@ public:
     void on_set_position(const Position& pos) override;
     void on_do_move(const Position& pos, Move m) override;
     void on_undo_move(const Position& pos, Move m) override;
+    std::unique_ptr<IEvaluator> clone() const override {
+        return std::make_unique<PstEvaluator>();
+    }
 
 private:
     static Score compute_full_mat_pst(const Position& pos);

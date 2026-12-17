@@ -43,6 +43,7 @@ struct SearchLimits {
 struct SearchConfig {
     int max_depth = 64;
     int hash_mb = 64;
+    int threads = 1;
     bool use_tt = true;
     bool use_quiescence = true;
     bool use_pvs = true;

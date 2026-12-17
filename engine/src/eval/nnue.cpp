@@ -214,15 +214,25 @@ bool NnueNetwork::load(const std::string& path) {
     return true;
 }
 
-NnueEvaluator::NnueEvaluator() : stack_(STACK_SIZE) {}
+NnueEvaluator::NnueEvaluator() : net_(std::make_shared<NnueNetwork>()), stack_(STACK_SIZE) {}
+
+NnueEvaluator::NnueEvaluator(std::shared_ptr<const NnueNetwork> shared_net)
+    : net_(std::move(shared_net)), stack_(STACK_SIZE) {}
+
+std::unique_ptr<IEvaluator> NnueEvaluator::clone() const {
+    return std::make_unique<NnueEvaluator>(net_);
+}
 
 bool NnueEvaluator::load_weights(const std::string& path) {
     top_ = -1;
-    return net_.load(path);
+    auto fresh = std::make_shared<NnueNetwork>();
+    const bool ok = fresh->load(path);
+    net_ = std::move(fresh);
+    return ok;
 }
 
 void NnueEvaluator::add_feature(int16_t* acc, int feat_idx) const {
-    const int16_t* w = net_.ft_weights.data() + static_cast<size_t>(feat_idx) * NnueNetwork::H1;
+    const int16_t* w = net_->ft_weights.data() + static_cast<size_t>(feat_idx) * NnueNetwork::H1;
 #ifdef __AVX2__
     for (int i = 0; i < NnueNetwork::H1; i += 16) {
         __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i));
@@ -237,7 +247,7 @@ void NnueEvaluator::add_feature(int16_t* acc, int feat_idx) const {
 }
 
 void NnueEvaluator::sub_feature(int16_t* acc, int feat_idx) const {
-    const int16_t* w = net_.ft_weights.data() + static_cast<size_t>(feat_idx) * NnueNetwork::H1;
+    const int16_t* w = net_->ft_weights.data() + static_cast<size_t>(feat_idx) * NnueNetwork::H1;
 #ifdef __AVX2__
     for (int i = 0; i < NnueNetwork::H1; i += 16) {
         __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(acc + i));
@@ -254,7 +264,7 @@ void NnueEvaluator::sub_feature(int16_t* acc, int feat_idx) const {
 void NnueEvaluator::refresh_perspective(const Position& pos, Color persp, Accumulator& acc) const {
     std::vector<int> feats;
     acc.bucket[persp] = NnueNetwork::king_bucket(persp, pos.king_square(persp));
-    acc.v[persp] = net_.ft_bias;
+    acc.v[persp] = net_->ft_bias;
     NnueNetwork::extract_features(pos, persp, feats);
     for (int f : feats) {
         add_feature(acc.v[persp].data(), f);
@@ -268,7 +278,7 @@ void NnueEvaluator::refresh_accumulator(const Position& pos, Accumulator& acc) c
 }
 
 void NnueEvaluator::on_set_position(const Position& pos) {
-    if (!net_.loaded) {
+    if (!is_loaded()) {
         top_ = -1;
         return;
     }
@@ -277,7 +287,7 @@ void NnueEvaluator::on_set_position(const Position& pos) {
 }
 
 void NnueEvaluator::on_do_move(const Position& pos, Move m) {
-    if (!net_.loaded) return;
+    if (!is_loaded()) return;
     if (top_ < 0 || top_ + 1 >= STACK_SIZE) {
         on_set_position(pos);
         return;
@@ -380,12 +390,12 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm)
 #endif
 
     // Layer 2 (256 u8 x i8 -> 32 i32) -> CReLU [0, 127] -> Layer 3 (32 -> 1)
-    int32_t out_sum = net_.l2_bias;
+    int32_t out_sum = net_->l2_bias;
     for (int j = 0; j < NnueNetwork::H2; ++j) {
-        const int32_t sum = net_.l1_bias[j] + dot_u8_i8_256(h1_u8, net_.l1_weights[j].data());
+        const int32_t sum = net_->l1_bias[j] + dot_u8_i8_256(h1_u8, net_->l1_weights[j].data());
         // Divide by QB (64) and clamp to [0, QA (127)]
         const int32_t act = std::clamp<int32_t>(sum >> 6, 0, NnueNetwork::QA);
-        out_sum += act * static_cast<int32_t>(net_.l2_weights[j]);
+        out_sum += act * static_cast<int32_t>(net_->l2_weights[j]);
     }
 
     // out_sum is scaled by (QA * QC) = 127 * 64 = 8128; map to centipawns (OUTPUT_SCALE = 400)
@@ -397,7 +407,7 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm)
 Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
     static const MaterialEvaluator base_material;
     const Score mat = base_material.evaluate(pos);
-    if (!net_.loaded) return mat;
+    if (!is_loaded()) return mat;
 
     Accumulator acc;
     refresh_accumulator(pos, acc);
@@ -409,14 +419,14 @@ Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
         h1_u8[NnueNetwork::H1 + i] = static_cast<uint8_t>(std::clamp<int16_t>(acc.v[~stm][i], 0, NnueNetwork::QA));
     }
 
-    int32_t out_sum = net_.l2_bias;
+    int32_t out_sum = net_->l2_bias;
     for (int j = 0; j < NnueNetwork::H2; ++j) {
-        int32_t sum = net_.l1_bias[j];
+        int32_t sum = net_->l1_bias[j];
         for (int i = 0; i < 2 * NnueNetwork::H1; ++i) {
-            sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(net_.l1_weights[j][i]);
+            sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(net_->l1_weights[j][i]);
         }
         const int32_t act = std::clamp<int32_t>(sum >> 6, 0, NnueNetwork::QA);
-        out_sum += act * static_cast<int32_t>(net_.l2_weights[j]);
+        out_sum += act * static_cast<int32_t>(net_->l2_weights[j]);
     }
 
     constexpr int32_t DENOM = static_cast<int32_t>(NnueNetwork::QA) * NnueNetwork::QC;
@@ -427,7 +437,7 @@ Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
 Score NnueEvaluator::evaluate(const Position& pos) const {
     static const MaterialEvaluator base_material;
     const Score mat = base_material.evaluate(pos);
-    if (!net_.loaded) {
+    if (!is_loaded()) {
         return mat;
     }
 

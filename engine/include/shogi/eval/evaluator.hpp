@@ -29,6 +29,9 @@ public:
 
     // Optional weight/parameter loading (returns true if unused or succeeded).
     virtual bool load_weights(const std::string& /*path*/) { return true; }
+
+    // Create a thread-local clone sharing immutable weights (for Lazy SMP workers).
+    virtual std::unique_ptr<IEvaluator> clone() const = 0;
 };
 
 std::unique_ptr<IEvaluator> create_evaluator(std::string_view name);

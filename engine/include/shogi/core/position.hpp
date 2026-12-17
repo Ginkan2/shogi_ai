@@ -3,6 +3,7 @@
 #include "shogi/core/bitboard.hpp"
 #include "shogi/core/types.hpp"
 
+#include <deque>
 #include <string>
 #include <string_view>
 
@@ -100,6 +101,9 @@ public:
 
     // Sanity check for debugging & unit tests (verifies bitboards, king_sq, zobrist keys)
     bool is_consistent() const;
+
+    // Deep-copy position along with its full StateInfo repetition history (for Lazy SMP threads)
+    Position clone_with_history(std::deque<StateInfo>& out_history) const;
 
 private:
     void clear();

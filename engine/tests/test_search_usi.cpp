@@ -169,18 +169,18 @@ TEST(TTTest, StoreProbeAndClear) {
     const Key k = 0x123456789ABCDEF0ULL;
     const Move m = Move::make_drop(GOLD, SQ_52, BLACK);
 
-    EXPECT_EQ(tt.probe(k), nullptr);
+    TTEntry e;
+    EXPECT_FALSE(tt.probe(k, e));
     tt.store(k, m, 250, 5, BOUND_EXACT);
 
-    const TTEntry* e = tt.probe(k);
-    ASSERT_NE(e, nullptr);
-    EXPECT_EQ(e->move(), m);
-    EXPECT_EQ(e->score, 250);
-    EXPECT_EQ(e->depth, 5);
-    EXPECT_EQ(e->bound(), BOUND_EXACT);
+    ASSERT_TRUE(tt.probe(k, e));
+    EXPECT_EQ(e.move(), m);
+    EXPECT_EQ(e.score, 250);
+    EXPECT_EQ(e.depth, 5);
+    EXPECT_EQ(e.bound(), BOUND_EXACT);
 
     tt.clear();
-    EXPECT_EQ(tt.probe(k), nullptr);
+    EXPECT_FALSE(tt.probe(k, e));
 }
 
 TEST(MoveGenTest, GenerateCapturesMatchesFilteredLegalMoves) {
@@ -428,10 +428,10 @@ TEST(TTTest, FourWayClusterPreservesFourCollidingKeys) {
 
     for (size_t i = 0; i < TTCluster::WAYS; ++i) {
         const Key k = base + static_cast<Key>(i * num_clusters);
-        const TTEntry* e = tt.probe(k);
-        ASSERT_NE(e, nullptr) << "Evicted colliding key " << i;
-        EXPECT_EQ(e->score, static_cast<Score>(100 + i * 10));
-        EXPECT_EQ(e->depth, static_cast<int>(4 + i));
+        TTEntry e;
+        ASSERT_TRUE(tt.probe(k, e)) << "Evicted colliding key " << i;
+        EXPECT_EQ(e.score, static_cast<Score>(100 + i * 10));
+        EXPECT_EQ(e.depth, static_cast<int>(4 + i));
     }
 }
 
@@ -521,5 +521,33 @@ TEST(Mate1PlyTest, DropBoardMatesAndZeroFalsePositives) {
             pos.undo_move(mv);
         }
     }
+}
+
+TEST(SearcherTest, LazySmpMultiThreadSearchScalesAndStaysConsistent) {
+    auto s1 = create_searcher("alphabeta");
+    auto s8 = create_searcher("alphabeta");
+    auto eval = create_evaluator("pst");
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_sfen("l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1", st));
+
+    SearchLimits limits;
+    limits.movetime_ms = 250;
+    std::atomic<bool> stop{false};
+
+    SearchConfig cfg1;
+    cfg1.threads = 1;
+    SearchResult r1 = s1->search(pos, *eval, limits, cfg1, stop, nullptr);
+
+    SearchConfig cfg8;
+    cfg8.threads = 8;
+    SearchResult r8 = s8->search(pos, *eval, limits, cfg8, stop, nullptr);
+
+    EXPECT_TRUE(is_legal_move(pos, r1.best_move));
+    EXPECT_TRUE(is_legal_move(pos, r8.best_move));
+    EXPECT_TRUE(pos.is_consistent());
+    // 8 threads should search significantly more total nodes than 1 thread in the same time
+    EXPECT_GT(r8.nodes, r1.nodes * 2);
 }
 

@@ -2,6 +2,7 @@
 
 #include "shogi/core/types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -15,25 +16,48 @@ enum TTBound : uint8_t {
     BOUND_EXACT = 3  // Exact PV score
 };
 
-// Compact 16-byte transposition table entry
+// Snapshot returned by value from lockless probe (safe against concurrent overwrites)
 struct TTEntry {
     Key key = 0;
     uint32_t move_raw = 0;
     int16_t score = 0;
     int8_t depth = 0;
-    uint8_t bound_gen = 0; // bits 0..1 = TTBound, bits 2..7 = generation
+    uint8_t bound_gen = 0;
 
     TTBound bound() const { return static_cast<TTBound>(bound_gen & 0x03U); }
     uint8_t generation() const { return static_cast<uint8_t>(bound_gen >> 2); }
     Move move() const { return Move(move_raw); }
 };
 
-static_assert(sizeof(TTEntry) == 16, "TTEntry must be 16 bytes");
+// Lockless 16-byte atomic TT slot using XOR verification (key_xor = key ^ data)
+struct AtomicTTEntry {
+    std::atomic<uint64_t> key_xor{0};
+    std::atomic<uint64_t> data{0};
+
+    static uint64_t pack_data(uint32_t move_raw, int16_t score, int8_t depth, uint8_t bound_gen) {
+        return static_cast<uint64_t>(move_raw)
+             | (static_cast<uint64_t>(static_cast<uint16_t>(score)) << 32)
+             | (static_cast<uint64_t>(static_cast<uint8_t>(depth)) << 48)
+             | (static_cast<uint64_t>(bound_gen) << 56);
+    }
+
+    static TTEntry unpack(Key key, uint64_t d) {
+        TTEntry e;
+        e.key = key;
+        e.move_raw = static_cast<uint32_t>(d & 0xFFFFFFFFULL);
+        e.score = static_cast<int16_t>((d >> 32) & 0xFFFFULL);
+        e.depth = static_cast<int8_t>((d >> 48) & 0xFFULL);
+        e.bound_gen = static_cast<uint8_t>((d >> 56) & 0xFFULL);
+        return e;
+    }
+};
+
+static_assert(sizeof(AtomicTTEntry) == 16, "AtomicTTEntry must be 16 bytes");
 
 // 4-way set-associative cluster fitting into a single 64-byte CPU cache line
 struct alignas(64) TTCluster {
     static constexpr size_t WAYS = 4;
-    TTEntry entries[WAYS];
+    AtomicTTEntry entries[WAYS];
 };
 
 static_assert(sizeof(TTCluster) == 64, "TTCluster must be 64 bytes (1 cache line)");
@@ -46,10 +70,10 @@ public:
     void clear();
     void new_search();
 
-    // Probe 4-way cluster for `key`. Returns matching entry or nullptr on miss.
-    const TTEntry* probe(Key key) const;
+    // Thread-safe lockless probe. Copies consistent snapshot into `out` and returns true on hit.
+    bool probe(Key key, TTEntry& out) const;
 
-    // Store entry into 4-way cluster with age + depth-preferred replacement.
+    // Thread-safe lockless store with age + depth-preferred replacement.
     void store(Key key, Move best_move, Score score, int depth, TTBound bound);
 
     // Estimate occupancy permille (0..1000) for USI `info hashfull`.

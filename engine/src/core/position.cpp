@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cctype>
 #include <sstream>
+#include <vector>
 
 namespace shogi {
 
@@ -716,6 +717,29 @@ bool Position::is_consistent() const {
     if (st_->checkers != expected_checkers) return false;
 
     return true;
+}
+
+Position Position::clone_with_history(std::deque<StateInfo>& out_history) const {
+    Position copy = *this;
+    out_history.clear();
+    if (st_ == nullptr) {
+        copy.st_ = nullptr;
+        return copy;
+    }
+
+    std::vector<const StateInfo*> chain;
+    for (const StateInfo* p = st_; p != nullptr; p = p->prev) {
+        chain.push_back(p);
+    }
+
+    StateInfo* prev_ptr = nullptr;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        out_history.push_back(**it);
+        out_history.back().prev = prev_ptr;
+        prev_ptr = &out_history.back();
+    }
+    copy.st_ = prev_ptr;
+    return copy;
 }
 
 } // namespace shogi

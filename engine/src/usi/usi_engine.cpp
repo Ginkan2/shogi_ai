@@ -99,6 +99,7 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << '\n';
 
     oss << "option name Hash type spin default " << config_.hash_mb << " min 1 max 4096\n";
+    oss << "option name Threads type spin default " << config_.threads << " min 1 max 32\n";
     oss << "option name MaxDepth type spin default " << config_.max_depth << " min 1 max 128\n";
     oss << "option name Seed type spin default " << config_.rng_seed << " min 0 max 2147483647\n";
     oss << "option name EvalFile type string default <empty>\n";
@@ -153,6 +154,8 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         }
     } else if (name == "Hash") {
         config_.hash_mb = std::clamp(std::stoi(value), 1, 4096);
+    } else if (name == "Threads") {
+        config_.threads = std::clamp(std::stoi(value), 1, 32);
     } else if (name == "MaxDepth") {
         config_.max_depth = std::clamp(std::stoi(value), 1, 128);
     } else if (name == "Seed") {

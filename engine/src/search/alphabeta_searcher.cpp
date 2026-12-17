@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
+#include <thread>
 
 namespace shogi {
 
@@ -47,7 +49,6 @@ void pick_best(MoveList& moves, std::array<int, MAX_MOVES>& scores, size_t idx) 
 } // namespace
 
 AlphaBetaSearcher::AlphaBetaSearcher() : tt_(64) {
-    // Initialize logarithmic LMR reduction table
     for (int d = 0; d < 64; ++d) {
         for (int m = 0; m < 64; ++m) {
             if (d >= 3 && m >= 3) {
@@ -57,18 +58,19 @@ AlphaBetaSearcher::AlphaBetaSearcher() : tt_(64) {
             }
         }
     }
+    workers_.push_back(std::make_unique<WorkerState>());
     clear();
 }
 
 void AlphaBetaSearcher::clear() {
     tt_.clear();
-    for (auto& k : killers_) k = {Move::none(), Move::none()};
-    for (auto& c : history_) {
-        for (auto& f : c) f.fill(0);
+    for (auto& w : workers_) {
+        w->reset_for_new_game();
     }
 }
 
-int AlphaBetaSearcher::score_move(const Position& pos, Color us, Move m, Move tt_move, int ply) const {
+int AlphaBetaSearcher::score_move(const WorkerState& w, const Position& pos, Color us,
+                                  Move m, Move tt_move, int ply) const {
     if (!tt_move.is_none() && m == tt_move) {
         return 2000000;
     }
@@ -79,30 +81,29 @@ int AlphaBetaSearcher::score_move(const Position& pos, Color us, Move m, Move tt
         if (!config_.use_see || m.is_promote() || pos.see_ge(m, 0)) {
             return 1000000 + mvv_lva;
         }
-        // Order losing captures below quiet moves
         return -100000 + mvv_lva;
     }
     if (m.is_promote()) {
         return 900000;
     }
     if (ply < MAX_PLY) {
-        if (m == killers_[ply][0]) return 800000;
-        if (m == killers_[ply][1]) return 790000;
+        if (m == w.killers_[ply][0]) return 800000;
+        if (m == w.killers_[ply][1]) return 790000;
     }
-    return history_[us][history_from_index(m)][m.to()];
+    return w.history_[us][history_from_index(m)][m.to()];
 }
 
-void AlphaBetaSearcher::update_quiet_heuristics(Color us, Move m, int depth, int ply) {
+void AlphaBetaSearcher::update_quiet_heuristics(WorkerState& w, Color us, Move m, int depth, int ply) {
     if (m.is_capture() || m.is_promote()) return;
 
-    if (ply < MAX_PLY && killers_[ply][0] != m) {
-        killers_[ply][1] = killers_[ply][0];
-        killers_[ply][0] = m;
+    if (ply < MAX_PLY && w.killers_[ply][0] != m) {
+        w.killers_[ply][1] = w.killers_[ply][0];
+        w.killers_[ply][0] = m;
     }
 
     const size_t fi = history_from_index(m);
     const Square to = m.to();
-    int32_t& h = history_[us][fi][to];
+    int32_t& h = w.history_[us][fi][to];
     const int32_t bonus = std::min(depth * depth * 16, 4096);
     h += bonus - (h * bonus) / 32768;
 }
@@ -139,28 +140,45 @@ int64_t AlphaBetaSearcher::compute_time_budget_ms(const SearchLimits& limits, Co
     return 0;
 }
 
-bool AlphaBetaSearcher::should_stop() {
-    if (aborted_) return true;
-    if (stop_flag_ && stop_flag_->load(std::memory_order_relaxed)) {
-        aborted_ = true;
+void AlphaBetaSearcher::flush_nodes(WorkerState& w) {
+    if (w.unflushed_nodes > 0) {
+        shared_nodes_.fetch_add(w.unflushed_nodes, std::memory_order_relaxed);
+        w.unflushed_nodes = 0;
+    }
+}
+
+bool AlphaBetaSearcher::should_stop(WorkerState& w, bool is_main) {
+    if (w.aborted) return true;
+    if (local_stop_.load(std::memory_order_relaxed)) {
+        w.aborted = true;
         return true;
     }
-    if (node_limit_ > 0 && nodes_ >= node_limit_) {
-        aborted_ = true;
+    if (external_stop_ && external_stop_->load(std::memory_order_relaxed)) {
+        local_stop_.store(true, std::memory_order_relaxed);
+        w.aborted = true;
         return true;
     }
-    if (hard_time_limit_ms_ > 0 && (nodes_ & 2047ULL) == 0) {
-        if (elapsed_ms() >= hard_time_limit_ms_) {
-            aborted_ = true;
+
+    if ((w.nodes & 2047ULL) == 0) {
+        flush_nodes(w);
+        if (node_limit_ > 0 && shared_nodes_.load(std::memory_order_relaxed) >= node_limit_) {
+            local_stop_.store(true, std::memory_order_relaxed);
+            w.aborted = true;
+            return true;
+        }
+        if (is_main && hard_time_limit_ms_ > 0 && elapsed_ms() >= hard_time_limit_ms_) {
+            local_stop_.store(true, std::memory_order_relaxed);
+            w.aborted = true;
             return true;
         }
     }
     return false;
 }
 
-Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta) {
-    if (ply > seldepth_) {
-        seldepth_ = ply;
+Score AlphaBetaSearcher::qsearch(WorkerState& w, Position& pos, IEvaluator& eval,
+                                 int ply, Score alpha, Score beta) {
+    if (ply > w.seldepth) {
+        w.seldepth = ply;
     }
 
     if (ply > 0) {
@@ -173,15 +191,17 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
     }
 
     if (ply >= MAX_PLY - 1) {
-        ++nodes_;
+        ++w.nodes;
+        ++w.unflushed_nodes;
         return eval.evaluate(pos);
     }
 
-    if (should_stop()) {
+    if (should_stop(w, &w == workers_[0].get())) {
         return 0;
     }
 
-    ++nodes_;
+    ++w.nodes;
+    ++w.unflushed_nodes;
 
     const bool in_check = pos.in_check();
     Score best_score = -SCORE_INFINITE;
@@ -214,7 +234,7 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
     std::array<int, MAX_MOVES> scores;
     const Color us = pos.side_to_move();
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(pos, us, moves[i], Move::none(), ply);
+        scores[i] = score_move(w, pos, us, moves[i], Move::none(), ply);
     }
 
     StateInfo st;
@@ -222,7 +242,6 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
         pick_best(moves, scores, i);
         const Move m = moves[i];
 
-        // Delta + SEE pruning for hopeless/losing non-promoting captures when not in check
         if (!in_check && m.is_capture() && !m.is_promote()) {
             const Score delta = MaterialEvaluator::piece_value(type_of(m.captured_piece())) + 250;
             if (stand_pat + delta < alpha) {
@@ -236,12 +255,12 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
         pos.do_move(m, st);
         eval.on_do_move(pos, m);
 
-        const Score score = -qsearch(pos, eval, ply + 1, -beta, -alpha);
+        const Score score = -qsearch(w, pos, eval, ply + 1, -beta, -alpha);
 
         eval.on_undo_move(pos, m);
         pos.undo_move(m);
 
-        if (aborted_) return 0;
+        if (w.aborted) return 0;
 
         if (score > best_score) {
             best_score = score;
@@ -257,12 +276,12 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
     return best_score;
 }
 
-Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int ply,
+Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval, int depth, int ply,
                                  Score alpha, Score beta, bool allow_null, Move root_pv_hint) {
-    pv_len_[ply] = 0;
+    w.pv_len_[ply] = 0;
 
-    if (ply > seldepth_) {
-        seldepth_ = ply;
+    if (ply > w.seldepth) {
+        w.seldepth = ply;
     }
 
     const bool is_root = (ply == 0);
@@ -279,15 +298,15 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
     }
 
     if (ply >= MAX_PLY - 1) {
-        ++nodes_;
+        ++w.nodes;
+        ++w.unflushed_nodes;
         return eval.evaluate(pos);
     }
 
-    if (should_stop()) {
+    if (should_stop(w, &w == workers_[0].get())) {
         return 0;
     }
 
-    // Check extension (limited by MAX_PLY guard)
     const bool in_check = pos.in_check();
     if (in_check && depth <= 0 && ply < MAX_PLY - 2) {
         depth = 1;
@@ -296,9 +315,10 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
     // 2. Leaf node -> Quiescence Search or static evaluation
     if (depth <= 0) {
         if (config_.use_quiescence) {
-            return qsearch(pos, eval, ply, alpha, beta);
+            return qsearch(w, pos, eval, ply, alpha, beta);
         }
-        ++nodes_;
+        ++w.nodes;
+        ++w.unflushed_nodes;
         return eval.evaluate(pos);
     }
 
@@ -309,17 +329,18 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         if (alpha >= beta) return alpha;
     }
 
-    // 3. Transposition Table probe
+    // 3. Lockless 4-way Transposition Table probe
     const Key pos_key = pos.key();
     Move tt_move = root_pv_hint;
     if (config_.use_tt) {
-        if (const TTEntry* tte = tt_.probe(pos_key)) {
+        TTEntry tte;
+        if (tt_.probe(pos_key, tte)) {
             if (tt_move.is_none()) {
-                tt_move = tte->move();
+                tt_move = tte.move();
             }
-            if (!is_pv && tte->depth >= depth) {
-                const Score tt_score = score_from_tt(tte->score, ply);
-                const TTBound bound = tte->bound();
+            if (!is_pv && tte.depth >= depth) {
+                const Score tt_score = score_from_tt(tte.score, ply);
+                const TTBound bound = tte.bound();
                 if (bound == BOUND_EXACT) {
                     return tt_score;
                 }
@@ -333,15 +354,16 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         }
     }
 
-    ++nodes_;
+    ++w.nodes;
+    ++w.unflushed_nodes;
 
-    // 4. Fast 1-ply mate check (when not in check at shallow depths)
+    // 4. Fast 1-ply mate check
     if (config_.use_mate1ply && !is_root && !in_check && depth <= 3) {
         const Move mate_move = find_mate_in_1(pos);
         if (!mate_move.is_none()) {
             const Score mate_score = SCORE_MATE - ply - 1;
-            pv_table_[ply][0] = mate_move;
-            pv_len_[ply] = 1;
+            w.pv_table_[ply][0] = mate_move;
+            w.pv_len_[ply] = 1;
             if (config_.use_tt) {
                 tt_.store(pos_key, mate_move, score_to_tt(mate_score, ply), depth, BOUND_EXACT);
             }
@@ -349,13 +371,12 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         }
     }
 
-    // Compute static evaluation once for pruning decisions on non-PV, non-check nodes
     Score static_eval = -SCORE_INFINITE;
     const bool can_prune = (!is_pv && !in_check && !is_root);
     if (can_prune) {
         static_eval = eval.evaluate(pos);
 
-        // 4a. Reverse Futility Pruning (Static Null Move Pruning)
+        // 4a. Reverse Futility Pruning
         if (config_.use_futility && depth <= 5 && beta < SCORE_MATE_IN_MAX_PLY) {
             const Score rfp_margin = 120 * depth;
             if (static_eval - rfp_margin >= beta) {
@@ -363,11 +384,11 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
             }
         }
 
-        // 4b. Razoring (shallow fail-low verification via qsearch)
+        // 4b. Razoring
         if (config_.use_futility && config_.use_quiescence && depth <= 2
             && alpha > -SCORE_MATE_IN_MAX_PLY && static_eval + 260 * depth <= alpha) {
-            const Score q = qsearch(pos, eval, ply, alpha, beta);
-            if (aborted_) return 0;
+            const Score q = qsearch(w, pos, eval, ply, alpha, beta);
+            if (w.aborted) return 0;
             if (q <= alpha) {
                 return q;
             }
@@ -379,11 +400,11 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
             const int R = 2 + depth / 6;
             StateInfo null_st;
             pos.do_null_move(null_st);
-            const Score null_score = -negamax(pos, eval, depth - 1 - R, ply + 1,
+            const Score null_score = -negamax(w, pos, eval, depth - 1 - R, ply + 1,
                                               -beta, -beta + 1, false);
             pos.undo_null_move();
 
-            if (aborted_) return 0;
+            if (w.aborted) return 0;
             if (null_score >= beta && !is_mate_score(null_score)) {
                 return beta;
             }
@@ -401,7 +422,7 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
     const Color us = pos.side_to_move();
     std::array<int, MAX_MOVES> scores;
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(pos, us, moves[i], tt_move, ply);
+        scores[i] = score_move(w, pos, us, moves[i], tt_move, ply);
     }
 
     const Score orig_alpha = alpha;
@@ -415,7 +436,6 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         const Move m = moves[i];
         const bool is_quiet = !m.is_capture() && !m.is_promote();
 
-        // Pre-move SEE pruning for clearly losing captures at shallow depths
         if (can_prune && config_.use_see && i > 0 && depth <= 4
             && m.is_capture() && !m.is_promote() && best_score > -SCORE_MATE_IN_MAX_PLY) {
             if (!pos.see_ge(m, -120 * depth)) {
@@ -426,7 +446,6 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         pos.do_move(m, st);
         const bool gives_check = pos.in_check();
 
-        // Move-level Futility Pruning & Late Move Pruning (quiet, non-checking moves only)
         if (can_prune && config_.use_futility && i > 0 && is_quiet && !gives_check
             && depth <= 3 && best_score > -SCORE_MATE_IN_MAX_PLY) {
             const int lmp_limit = 6 + depth * depth * 3;
@@ -445,9 +464,8 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
         Score score = 0;
 
         if (i == 0 || !config_.use_pvs) {
-            score = -negamax(pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
+            score = -negamax(w, pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
         } else {
-            // Late Move Reductions (LMR) for quiet, non-checking moves
             int reduction = 0;
             if (config_.use_lmr && depth >= 3 && i >= 3
                 && !in_check && !gives_check
@@ -456,30 +474,27 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
                 if (is_pv) {
                     reduction = std::max(0, reduction - 1);
                 }
-                if (ply < MAX_PLY && (m == killers_[ply][0] || m == killers_[ply][1])) {
+                if (ply < MAX_PLY && (m == w.killers_[ply][0] || m == w.killers_[ply][1])) {
                     reduction = std::max(0, reduction - 1);
                 }
                 reduction = std::min(reduction, depth - 2);
             }
 
-            // Reduced zero-window search
-            score = -negamax(pos, eval, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, true);
+            score = -negamax(w, pos, eval, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, true);
 
-            // Re-search at full depth with zero window if LMR failed high
-            if (!aborted_ && reduction > 0 && score > alpha) {
-                score = -negamax(pos, eval, depth - 1, ply + 1, -alpha - 1, -alpha, true);
+            if (!w.aborted && reduction > 0 && score > alpha) {
+                score = -negamax(w, pos, eval, depth - 1, ply + 1, -alpha - 1, -alpha, true);
             }
 
-            // Re-search with full window on PV node fail-high
-            if (!aborted_ && is_pv && score > alpha && score < beta) {
-                score = -negamax(pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
+            if (!w.aborted && is_pv && score > alpha && score < beta) {
+                score = -negamax(w, pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
             }
         }
 
         eval.on_undo_move(pos, m);
         pos.undo_move(m);
 
-        if (aborted_) return 0;
+        if (w.aborted) return 0;
 
         if (score > best_score) {
             best_score = score;
@@ -488,24 +503,23 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
             if (score > alpha) {
                 alpha = score;
 
-                // Update triangular PV
-                pv_table_[ply][0] = m;
-                const int child_len = pv_len_[ply + 1];
+                w.pv_table_[ply][0] = m;
+                const int child_len = w.pv_len_[ply + 1];
                 for (int j = 0; j < child_len && j + 1 < MAX_PLY; ++j) {
-                    pv_table_[ply][j + 1] = pv_table_[ply + 1][j];
+                    w.pv_table_[ply][j + 1] = w.pv_table_[ply + 1][j];
                 }
-                pv_len_[ply] = std::min(child_len + 1, MAX_PLY - 1);
+                w.pv_len_[ply] = std::min(child_len + 1, MAX_PLY - 1);
 
                 if (alpha >= beta) {
-                    update_quiet_heuristics(us, m, depth, ply);
-                    break; // Beta cutoff
+                    update_quiet_heuristics(w, us, m, depth, ply);
+                    break;
                 }
             }
         }
     }
 
-    // 6. Store result in Transposition Table
-    if (config_.use_tt && !aborted_) {
+    // 6. Store in lockless 4-way TT
+    if (config_.use_tt && !w.aborted) {
         TTBound bound = BOUND_EXACT;
         if (best_score <= orig_alpha) {
             bound = BOUND_UPPER;
@@ -525,6 +539,8 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
                                        const std::atomic<bool>& stop_flag,
                                        const InfoCallback& on_info) {
     config_ = config;
+    const int num_threads = std::clamp(config_.threads, 1, 32);
+
     if (config_.hash_mb != configured_hash_mb_) {
         tt_.resize(static_cast<size_t>(config_.hash_mb));
         configured_hash_mb_ = config_.hash_mb;
@@ -533,21 +549,19 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
         tt_.new_search();
     }
 
-    // Decay history table & reset killers for the new search
-    for (auto& k : killers_) k = {Move::none(), Move::none()};
-    for (auto& c : history_) {
-        for (auto& f : c) {
-            for (int32_t& v : f) v >>= 1;
-        }
+    while (static_cast<int>(workers_.size()) < num_threads) {
+        workers_.push_back(std::make_unique<WorkerState>());
+    }
+    for (int t = 0; t < num_threads; ++t) {
+        workers_[t]->prepare_for_search();
     }
 
     start_time_ = Clock::now();
     hard_time_limit_ms_ = compute_time_budget_ms(limits, pos.side_to_move());
     node_limit_ = limits.nodes;
-    nodes_ = 0;
-    seldepth_ = 0;
-    stop_flag_ = &stop_flag;
-    aborted_ = false;
+    external_stop_ = &stop_flag;
+    local_stop_.store(false, std::memory_order_relaxed);
+    shared_nodes_.store(0, std::memory_order_relaxed);
 
     SearchResult result;
 
@@ -563,7 +577,7 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
     result.best_move = root_moves[0];
     result.pv = {root_moves[0]};
 
-    // Instant root 1-ply mate shortcut (unless infinite analysis)
+    // Instant root 1-ply mate shortcut
     if (config_.use_mate1ply && !limits.infinite && !pos.in_check()) {
         const Move mate1 = find_mate_in_1(pos);
         if (!mate1.is_none()) {
@@ -589,28 +603,102 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
         }
     }
 
-    eval.on_set_position(pos);
-
     const int target_depth = (limits.depth > 0)
                                  ? std::min(limits.depth, MAX_PLY - 1)
                                  : std::min(config_.max_depth, MAX_PLY - 1);
+
+    // Prepare isolated per-thread Position, history, and Evaluator clones BEFORE mutating `pos`
+    std::vector<std::deque<StateInfo>> helper_histories(static_cast<size_t>(num_threads));
+    std::vector<Position> helper_positions(static_cast<size_t>(num_threads));
+    std::vector<std::unique_ptr<IEvaluator>> helper_evals(static_cast<size_t>(num_threads));
+    for (int tid = 1; tid < num_threads; ++tid) {
+        helper_positions[tid] = pos.clone_with_history(helper_histories[tid]);
+        helper_evals[tid] = eval.clone();
+    }
+
+    // Launch Lazy SMP helper threads (tid = 1 .. num_threads - 1)
+    std::vector<std::thread> helper_threads;
+    if (num_threads > 1) {
+        helper_threads.reserve(static_cast<size_t>(num_threads - 1));
+        for (int tid = 1; tid < num_threads; ++tid) {
+            helper_threads.emplace_back([this, tid, &helper_positions, &helper_evals, target_depth]() {
+                Position& local_pos = helper_positions[tid];
+                IEvaluator& local_eval = *helper_evals[tid];
+                local_eval.on_set_position(local_pos);
+
+                WorkerState& w = *workers_[tid];
+                Move prev_best = Move::none();
+                Score prev_score = 0;
+
+                // Staggered depth diversification across helper threads
+                const int start_d = 1 + (tid % 2);
+                for (int d = start_d; d <= target_depth; ++d) {
+                    if (local_stop_.load(std::memory_order_relaxed)) break;
+                    if (d > 3 && ((d + tid) % 3 == 0)) continue;
+
+                    w.seldepth = 0;
+                    Score score = 0;
+                    if (d >= 4 && !is_mate_score(prev_score)) {
+                        Score delta = 45 + (tid % 4) * 15;
+                        Score alpha = std::max(-SCORE_INFINITE, prev_score - delta);
+                        Score beta = std::min(SCORE_INFINITE, prev_score + delta);
+                        while (!w.aborted) {
+                            score = negamax(w, local_pos, local_eval, d, 0, alpha, beta, true, prev_best);
+                            if (w.aborted) break;
+                            if (score <= alpha) {
+                                alpha = std::max(-SCORE_INFINITE, alpha - delta);
+                                delta *= 2;
+                            } else if (score >= beta) {
+                                beta = std::min(SCORE_INFINITE, beta + delta);
+                                delta *= 2;
+                            } else {
+                                break;
+                            }
+                            if (delta > 2000) {
+                                alpha = -SCORE_INFINITE;
+                                beta = SCORE_INFINITE;
+                            }
+                        }
+                    } else {
+                        score = negamax(w, local_pos, local_eval, d, 0,
+                                        -SCORE_INFINITE, SCORE_INFINITE, true, prev_best);
+                    }
+
+                    if (w.aborted) break;
+                    if (w.pv_len_[0] > 0) {
+                        prev_best = w.pv_table_[0][0];
+                        w.completed_depth = d;
+                        w.completed_score = score;
+                        w.completed_move = w.pv_table_[0][0];
+                        w.completed_ponder = (w.pv_len_[0] > 1) ? w.pv_table_[0][1] : Move::none();
+                        w.completed_pv.assign(w.pv_table_[0].begin(), w.pv_table_[0].begin() + w.pv_len_[0]);
+                    }
+                    prev_score = score;
+                }
+                flush_nodes(w);
+            });
+        }
+    }
+
+    // Main thread (tid = 0) iterative deepening
+    WorkerState& main_w = *workers_[0];
+    eval.on_set_position(pos);
 
     Move prev_best = Move::none();
     Score prev_score = 0;
 
     for (int d = 1; d <= target_depth; ++d) {
-        seldepth_ = 0;
+        main_w.seldepth = 0;
         Score score = 0;
 
-        // Aspiration windows from depth >= 4
         if (d >= 4 && !is_mate_score(prev_score)) {
             Score delta = 45;
             Score alpha = std::max(-SCORE_INFINITE, prev_score - delta);
             Score beta = std::min(SCORE_INFINITE, prev_score + delta);
 
             while (true) {
-                score = negamax(pos, eval, d, 0, alpha, beta, true, prev_best);
-                if (aborted_) break;
+                score = negamax(main_w, pos, eval, d, 0, alpha, beta, true, prev_best);
+                if (main_w.aborted) break;
 
                 if (score <= alpha) {
                     alpha = std::max(-SCORE_INFINITE, alpha - delta);
@@ -627,35 +715,38 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
                 }
             }
         } else {
-            score = negamax(pos, eval, d, 0, -SCORE_INFINITE, SCORE_INFINITE, true, prev_best);
+            score = negamax(main_w, pos, eval, d, 0, -SCORE_INFINITE, SCORE_INFINITE, true, prev_best);
         }
 
-        if (aborted_) {
+        if (main_w.aborted) {
             break;
         }
 
-        if (pv_len_[0] > 0) {
-            result.best_move = pv_table_[0][0];
-            result.ponder_move = (pv_len_[0] > 1) ? pv_table_[0][1] : Move::none();
-            result.pv.assign(pv_table_[0].begin(), pv_table_[0].begin() + pv_len_[0]);
+        flush_nodes(main_w);
+        const uint64_t total_n = shared_nodes_.load(std::memory_order_relaxed);
+
+        if (main_w.pv_len_[0] > 0) {
+            result.best_move = main_w.pv_table_[0][0];
+            result.ponder_move = (main_w.pv_len_[0] > 1) ? main_w.pv_table_[0][1] : Move::none();
+            result.pv.assign(main_w.pv_table_[0].begin(), main_w.pv_table_[0].begin() + main_w.pv_len_[0]);
             prev_best = result.best_move;
         }
         prev_score = score;
         result.score = score;
         result.depth = d;
-        result.nodes = nodes_;
+        result.nodes = total_n;
         result.time_ms = elapsed_ms();
 
         if (on_info) {
             SearchInfo info;
             info.depth = d;
-            info.seldepth = seldepth_;
+            info.seldepth = main_w.seldepth;
             info.score = score;
-            info.nodes = nodes_;
+            info.nodes = total_n;
             info.time_ms = result.time_ms;
             info.nps = (result.time_ms > 0)
-                           ? (nodes_ * 1000ULL / static_cast<uint64_t>(result.time_ms))
-                           : (nodes_ * 1000ULL);
+                           ? (total_n * 1000ULL / static_cast<uint64_t>(result.time_ms))
+                           : (total_n * 1000ULL);
             info.hashfull = config_.use_tt ? tt_.hashfull() : 0;
             info.pv = result.pv;
             on_info(info);
@@ -665,13 +756,36 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
             break;
         }
 
-        // Soft time cutoff: don't start a deeper iteration if > 50% of budget is already used
         if (hard_time_limit_ms_ > 0 && elapsed_ms() * 2 >= hard_time_limit_ms_) {
             break;
         }
     }
 
-    result.nodes = nodes_;
+    // Signal all Lazy SMP helper threads to stop and join cleanly
+    local_stop_.store(true, std::memory_order_relaxed);
+    for (auto& th : helper_threads) {
+        if (th.joinable()) th.join();
+    }
+
+    flush_nodes(main_w);
+
+    // Best-thread selection: adopt a helper's result if it found a winning mate or searched strictly deeper
+    for (int tid = 1; tid < num_threads; ++tid) {
+        const WorkerState& hw = *workers_[tid];
+        if (hw.completed_move.is_none() || hw.completed_depth <= 0) continue;
+        const bool helper_mate_win = (hw.completed_score >= SCORE_MATE_IN_MAX_PLY);
+        const bool cur_mate_win = (result.score >= SCORE_MATE_IN_MAX_PLY);
+        if ((helper_mate_win && (!cur_mate_win || hw.completed_score > result.score))
+            || (!cur_mate_win && hw.completed_depth > result.depth)) {
+            result.best_move = hw.completed_move;
+            result.ponder_move = hw.completed_ponder;
+            result.score = hw.completed_score;
+            result.depth = hw.completed_depth;
+            result.pv = hw.completed_pv;
+        }
+    }
+
+    result.nodes = shared_nodes_.load(std::memory_order_relaxed);
     result.time_ms = elapsed_ms();
     return result;
 }

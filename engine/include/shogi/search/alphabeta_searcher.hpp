@@ -4,13 +4,16 @@
 #include "shogi/search/tt.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <memory>
+#include <vector>
 
 namespace shogi {
 
-// Full-featured iterative-deepening Alpha-Beta searcher with individually toggleable
-// Transposition Table, Quiescence Search, PVS, Null Move Pruning, LMR,
-// Aspiration Windows, Killer Moves, and History Heuristic.
+// Full-featured iterative-deepening Lazy SMP Alpha-Beta searcher with lockless 4-way TT,
+// Quiescence Search, PVS, Null Move Pruning, SEE, 1-ply mate, RFP, Razoring, Futility,
+// LMP, LMR, Aspiration Windows, Killer Moves, and History Heuristic.
 class AlphaBetaSearcher final : public ISearcher {
 public:
     AlphaBetaSearcher();
@@ -27,43 +30,84 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+    static constexpr size_t HIST_FROM_NB = SQ_NB + 7;
 
-    Score negamax(Position& pos, IEvaluator& eval, int depth, int ply,
+    // Per-thread search state for zero-contention Lazy SMP
+    struct WorkerState {
+        std::array<std::array<Move, MAX_PLY>, MAX_PLY> pv_table_{};
+        std::array<int, MAX_PLY> pv_len_{};
+        std::array<std::array<Move, 2>, MAX_PLY> killers_{};
+        std::array<std::array<std::array<int32_t, SQ_NB>, HIST_FROM_NB>, COLOR_NB> history_{};
+
+        uint64_t nodes = 0;
+        uint64_t unflushed_nodes = 0;
+        int seldepth = 0;
+        bool aborted = false;
+
+        // Last fully completed root iteration result (for Lazy SMP best-thread selection)
+        int completed_depth = 0;
+        Score completed_score = 0;
+        Move completed_move = Move::none();
+        Move completed_ponder = Move::none();
+        std::vector<Move> completed_pv;
+
+        void reset_for_new_game() {
+            for (auto& k : killers_) k = {Move::none(), Move::none()};
+            for (auto& c : history_) {
+                for (auto& f : c) f.fill(0);
+            }
+        }
+
+        void prepare_for_search() {
+            for (auto& k : killers_) k = {Move::none(), Move::none()};
+            for (auto& c : history_) {
+                for (auto& f : c) {
+                    for (int32_t& v : f) v >>= 1;
+                }
+            }
+            nodes = 0;
+            unflushed_nodes = 0;
+            seldepth = 0;
+            aborted = false;
+            completed_depth = 0;
+            completed_score = 0;
+            completed_move = Move::none();
+            completed_ponder = Move::none();
+            completed_pv.clear();
+        }
+    };
+
+    Score negamax(WorkerState& w, Position& pos, IEvaluator& eval, int depth, int ply,
                   Score alpha, Score beta, bool allow_null, Move root_pv_hint = Move::none());
 
-    Score qsearch(Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta);
+    Score qsearch(WorkerState& w, Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta);
 
-    int score_move(const Position& pos, Color us, Move m, Move tt_move, int ply) const;
-    void update_quiet_heuristics(Color us, Move m, int depth, int ply);
+    int score_move(const WorkerState& w, const Position& pos, Color us, Move m, Move tt_move, int ply) const;
+    void update_quiet_heuristics(WorkerState& w, Color us, Move m, int depth, int ply);
 
-    bool should_stop();
+    void flush_nodes(WorkerState& w);
+    bool should_stop(WorkerState& w, bool is_main);
     int64_t elapsed_ms() const;
     int64_t compute_time_budget_ms(const SearchLimits& limits, Color us) const;
 
-    // Transposition Table
+    // Shared lockless 4-way Transposition Table
     TranspositionTable tt_;
     int configured_hash_mb_ = 64;
 
-    // Triangular PV table
-    std::array<std::array<Move, MAX_PLY>, MAX_PLY> pv_table_{};
-    std::array<int, MAX_PLY> pv_len_{};
-
-    // Killer moves (2 slots per ply) & History heuristic (from 0..80 or drop 81..87 -> to 0..80)
-    static constexpr size_t HIST_FROM_NB = SQ_NB + 7;
-    std::array<std::array<Move, 2>, MAX_PLY> killers_{};
-    std::array<std::array<std::array<int32_t, SQ_NB>, HIST_FROM_NB>, COLOR_NB> history_{};
+    // Persistent worker states (keeps history across moves for all threads)
+    std::vector<std::unique_ptr<WorkerState>> workers_;
 
     // Precomputed LMR reduction table [depth][move_index]
     std::array<std::array<int, 64>, 64> lmr_table_{};
 
+    // Shared read-only search parameters & atomic coordination
     SearchConfig config_{};
     Clock::time_point start_time_;
     int64_t hard_time_limit_ms_ = 0;
     uint64_t node_limit_ = 0;
-    uint64_t nodes_ = 0;
-    int seldepth_ = 0;
-    const std::atomic<bool>* stop_flag_ = nullptr;
-    bool aborted_ = false;
+    const std::atomic<bool>* external_stop_ = nullptr;
+    std::atomic<bool> local_stop_{false};
+    std::atomic<uint64_t> shared_nodes_{0};
 };
 
 } // namespace shogi
