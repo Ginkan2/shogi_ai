@@ -42,7 +42,7 @@ private:
     std::deque<StateInfo> state_history_;
 
     std::string searcher_name_ = "alphabeta";
-    std::string evaluator_name_ = "material";
+    std::string evaluator_name_ = "pst";
     std::string eval_file_;
     SearchConfig config_;
 

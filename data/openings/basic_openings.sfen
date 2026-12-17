@@ -1,0 +1,25 @@
+# Balanced Shogi opening positions (verified via shogi_engine arbiter)
+# Startpos
+lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1
+# Aigakari
+lnsgkgsnl/1r5b1/p1ppppppp/9/1p5P1/9/PPPPPPP1P/1B5R1/LNSGKGSNL b - 5
+# Yagura
+ln1gkgsnl/1r1s3b1/p1pppp1pp/1p4p2/9/2PP5/PP2PPPPP/1BG4R1/LNS1KGSNL b - 7
+# Kakugawari
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p7/2P4P1/PPBPPPP1P/7R1/LNSGKGSNL b - 7
+# Yokofudori
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p5P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7
+# Sente_Shikenbisha
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p7/2PP5/PP2PPPPP/1B1R5/LNSGKGSNL b - 7
+# Sente_Sankenbisha
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1pP6/9/PP1PPPPPP/1BR6/LNSGKGSNL b - 7
+# Gokigen_Nakabisha
+lnsgkgsnl/4r2b1/pppp1p1pp/4p1p2/7P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7
+# Sente_Nakabisha
+lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p2P4/9/PPPP1PPPP/1B2R4/LNSGKGSNL b - 7
+# Gote_Shikenbisha
+lnsgkgsnl/5r1b1/ppppp2pp/5pp2/7P1/2P6/PP1PPPP1P/1B5R1/LNSGKGSNL b - 7
+# Aifuribisha
+lnsgkgsnl/2r4b1/ppppp2pp/5pp2/9/2PP5/PP2PPPPP/1B1R5/LNSGKGSNL b - 7
+# Gangi
+lnsgkgsnl/1r5b1/p1ppp2pp/1p3pp2/9/2PPP4/PP3PPPP/1B5R1/LNSGKGSNL b - 7

@@ -46,6 +46,10 @@ private:
 //           nifu (two pawns on a file), dead-rank drops, and uchifuzume (pawn drop mate).
 void generate_legal(const Position& pos, MoveList& list);
 
+// Generate strictly legal tactical moves (captures and promotions) for Quiescence Search.
+// Precondition: !pos.in_check() (when in check, use generate_legal for evasions).
+void generate_captures(const Position& pos, MoveList& list);
+
 // Check whether a given move is strictly legal in pos.
 bool is_legal_move(const Position& pos, Move m);
 

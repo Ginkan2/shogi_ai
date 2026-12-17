@@ -1,0 +1,60 @@
+{
+  "name": "shogi_ai_core_benchmark_v1",
+  "description": "Opening, middlegame, endgame, and tactical benchmark suite for NPS, depth, and solve accuracy.",
+  "positions": [
+    {
+      "id": "open_startpos",
+      "category": "opening",
+      "sfen": "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1"
+    },
+    {
+      "id": "open_yagura",
+      "category": "opening",
+      "sfen": "ln1gkgsnl/1r1s3b1/p1pppp1pp/1p4p2/9/2PP5/PP2PPPPP/1BG4R1/LNS1KGSNL b - 7"
+    },
+    {
+      "id": "open_shikenbisha",
+      "category": "opening",
+      "sfen": "lnsgkgsnl/1r5b1/p1pppp1pp/6p2/1p7/2PP5/PP2PPPPP/1B1R5/LNSGKGSNL b - 7"
+    },
+    {
+      "id": "mid_complex_1",
+      "category": "middlegame",
+      "sfen": "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1"
+    },
+    {
+      "id": "mid_combat_2",
+      "category": "middlegame",
+      "sfen": "lnsg1gsnl/1r4kb1/p1pppp1pp/1p4p2/9/2P3P2/PP1PPP1PP/1BG3SR1/LNS1KG1NL b - 1"
+    },
+    {
+      "id": "end_heavy_drops",
+      "category": "endgame",
+      "sfen": "4k4/4r4/4P4/2b3B2/9/9/4p4/4R4/4K4 b RBGSLNP2p 1"
+    },
+    {
+      "id": "tac_mate_in_1",
+      "category": "tactical",
+      "sfen": "3lkl3/3l1l3/4G4/9/9/9/9/9/4K4 b G 1",
+      "best_moves": ["G*5b"]
+    },
+    {
+      "id": "tac_mate_in_3",
+      "category": "tactical",
+      "sfen": "7sk/6G2/p7P/9/9/9/9/9/4K4 b RG 1",
+      "best_moves": ["G*1b", "R*1b", "3b2a", "R*3a"]
+    },
+    {
+      "id": "tac_free_rook",
+      "category": "tactical",
+      "sfen": "4k4/9/9/9/4r4/9/4R4/9/4K4 b - 1",
+      "best_moves": ["5g5e"]
+    },
+    {
+      "id": "tac_avoid_horizon",
+      "category": "tactical",
+      "sfen": "4k4/9/5s3/5p3/9/9/9/1B7/4K4 b - 1",
+      "avoid_moves": ["8h4d", "8h4d+"]
+    }
+  ]
+}

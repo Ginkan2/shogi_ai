@@ -45,6 +45,7 @@ struct SearchConfig {
     int hash_mb = 64;
     bool use_tt = true;
     bool use_quiescence = true;
+    bool use_pvs = true;
     bool use_null_move = true;
     bool use_lmr = true;
     uint64_t rng_seed = 0; // 0 = non-deterministic seed
@@ -57,6 +58,7 @@ struct SearchInfo {
     uint64_t nodes = 0;
     int64_t time_ms = 0;
     uint64_t nps = 0;
+    int hashfull = 0;
     std::vector<Move> pv;
 };
 

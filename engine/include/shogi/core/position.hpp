@@ -18,6 +18,7 @@ struct StateInfo {
     Bitboard checkers;
     Bitboard blockers[COLOR_NB];
     int continuous_check[COLOR_NB] = {0, 0};
+    int plies_from_null = 0;
     Move last_move = Move::none();
     StateInfo* prev = nullptr;
 
@@ -78,6 +79,10 @@ public:
     // Move execution (zero heap allocation; caller owns StateInfo on stack)
     void do_move(Move m, StateInfo& new_st);
     void undo_move(Move m);
+
+    // Null move (pass turn) for Null Move Pruning. Precondition: !in_check().
+    void do_null_move(StateInfo& new_st);
+    void undo_null_move();
 
     // Special Shogi rule checks
     // Checks whether dropping a pawn by side_to_move_ on `to` is illegal uchifuzume (打ち歩詰め).

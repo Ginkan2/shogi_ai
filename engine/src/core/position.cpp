@@ -326,6 +326,7 @@ void Position::do_move(Move m, StateInfo& new_st) {
     new_st.hand_key = st_->hand_key;
     new_st.continuous_check[BLACK] = st_->continuous_check[BLACK];
     new_st.continuous_check[WHITE] = st_->continuous_check[WHITE];
+    new_st.plies_from_null = st_->plies_from_null + 1;
     new_st.last_move = m;
     new_st.prev = st_;
 
@@ -417,6 +418,33 @@ void Position::undo_move(Move m) {
     st_ = st_->prev;
 }
 
+void Position::do_null_move(StateInfo& new_st) {
+    assert(st_ != nullptr);
+    assert(!in_check());
+
+    new_st.board_key = st_->board_key ^ zobrist::SIDE_KEY;
+    new_st.hand_key = st_->hand_key;
+    new_st.checkers = Bitboard::empty();
+    new_st.blockers[BLACK] = st_->blockers[BLACK];
+    new_st.blockers[WHITE] = st_->blockers[WHITE];
+    new_st.continuous_check[BLACK] = 0;
+    new_st.continuous_check[WHITE] = 0;
+    new_st.plies_from_null = 0;
+    new_st.last_move = Move::none();
+    new_st.prev = st_;
+
+    side_to_move_ = ~side_to_move_;
+    ++game_ply_;
+    st_ = &new_st;
+}
+
+void Position::undo_null_move() {
+    assert(st_ != nullptr && st_->prev != nullptr);
+    side_to_move_ = ~side_to_move_;
+    --game_ply_;
+    st_ = st_->prev;
+}
+
 bool Position::is_pawn_drop_mate(Square to) const {
     const Color us = side_to_move_;
     const Color them = ~us;
@@ -455,11 +483,12 @@ bool Position::is_pawn_drop_mate(Square to) const {
 }
 
 RepetitionState Position::is_repetition(int max_ply) const {
+    const int limit = std::min(max_ply, st_->plies_from_null);
     const StateInfo* p = st_;
     int dist = 0;
     int count = 1;
 
-    while (dist + 2 <= max_ply && p->prev != nullptr && p->prev->prev != nullptr) {
+    while (dist + 2 <= limit && p->prev != nullptr && p->prev->prev != nullptr) {
         p = p->prev->prev;
         dist += 2;
 

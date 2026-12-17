@@ -27,7 +27,8 @@ std::string format_info(const SearchInfo& info) {
     }
     oss << " nodes " << info.nodes
         << " time " << info.time_ms
-        << " nps " << info.nps;
+        << " nps " << info.nps
+        << " hashfull " << info.hashfull;
     if (!info.pv.empty()) {
         oss << " pv";
         for (Move m : info.pv) {
@@ -82,7 +83,7 @@ void UsiEngine::ensure_components() {
 
 void UsiEngine::handle_usi(std::ostream& out) {
     std::ostringstream oss;
-    oss << "id name shogi_ai 0.2.0\n";
+    oss << "id name shogi_ai 0.3.0\n";
     oss << "id author shogi_ai\n";
 
     oss << "option name Searcher type combo default " << searcher_name_;
@@ -103,6 +104,7 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << "option name EvalFile type string default <empty>\n";
     oss << "option name UseTT type check default " << (config_.use_tt ? "true" : "false") << '\n';
     oss << "option name UseQuiescence type check default " << (config_.use_quiescence ? "true" : "false") << '\n';
+    oss << "option name UsePVS type check default " << (config_.use_pvs ? "true" : "false") << '\n';
     oss << "option name UseNullMove type check default " << (config_.use_null_move ? "true" : "false") << '\n';
     oss << "option name UseLMR type check default " << (config_.use_lmr ? "true" : "false") << '\n';
     oss << "usiok";
@@ -159,6 +161,8 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         config_.use_tt = parse_bool(value);
     } else if (name == "UseQuiescence") {
         config_.use_quiescence = parse_bool(value);
+    } else if (name == "UsePVS") {
+        config_.use_pvs = parse_bool(value);
     } else if (name == "UseNullMove") {
         config_.use_null_move = parse_bool(value);
     } else if (name == "UseLMR") {

@@ -185,6 +185,76 @@ void generate_legal_for_color(const Position& pos, MoveList& list) {
     }
 }
 
+template <Color Us>
+void generate_captures_for_color(const Position& pos, MoveList& list) {
+    list.clear();
+
+    constexpr Color Them = ~Us;
+    const Square ksq = pos.king_square(Us);
+    const Bitboard occ = pos.occupied();
+    const Bitboard pinned = pos.pinned(Us);
+    const Bitboard enemies = pos.pieces(Them);
+    const Bitboard empty = pos.empty_bb();
+    const Bitboard promo_zone = bb::promotion_zone_bb(Us);
+
+    // 1. King captures
+    if (ksq != SQ_NONE) {
+        const Bitboard occ_no_king = occ ^ bb::square_bb(ksq);
+        Bitboard targets = bb::king_attacks(ksq) & enemies;
+        while (targets.any()) {
+            const Square to = targets.pop_lsb();
+            if (pos.attackers_to(Them, to, occ_no_king).none()) {
+                list.push(Move::make_move(ksq, to, make_piece(Us, KING), pos.piece_on(to), false));
+            }
+        }
+    }
+
+    // 2. Non-king captures and (for promotable pieces) quiet promotions
+    auto gen_tactical = [&](PieceType pt, auto attack_fn) {
+        const bool promotable = can_promote(pt);
+        Bitboard bb_pieces = pos.pieces(Us, pt);
+        while (bb_pieces.any()) {
+            const Square from = bb_pieces.pop_lsb();
+            Bitboard att = attack_fn(from);
+            if (pinned.test(from)) {
+                att &= bb::line_bb(ksq, from);
+            }
+
+            // Captures (both promoted and unpromoted where legal)
+            Bitboard caps = att & enemies;
+            if (caps.any()) {
+                emit_board_moves<Us>(pos, pt, from, caps, list);
+            }
+
+            // Quiet promotions (non-captures that promote)
+            if (promotable) {
+                Bitboard quiet_promos = is_promotion_zone(Us, from)
+                                            ? (att & empty)
+                                            : (att & empty & promo_zone);
+                const Piece moved = make_piece(Us, pt);
+                while (quiet_promos.any()) {
+                    const Square to = quiet_promos.pop_lsb();
+                    list.push(Move::make_move(from, to, moved, NO_PIECE, true));
+                }
+            }
+        }
+    };
+
+    gen_tactical(PAWN,   [&](Square sq) { return bb::pawn_attacks(Us, sq); });
+    gen_tactical(LANCE,  [&](Square sq) { return bb::lance_attacks(Us, sq, occ); });
+    gen_tactical(KNIGHT, [&](Square sq) { return bb::knight_attacks(Us, sq); });
+    gen_tactical(SILVER, [&](Square sq) { return bb::silver_attacks(Us, sq); });
+    gen_tactical(BISHOP, [&](Square sq) { return bb::bishop_attacks(sq, occ); });
+    gen_tactical(ROOK,   [&](Square sq) { return bb::rook_attacks(sq, occ); });
+    gen_tactical(GOLD,       [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_tactical(PRO_PAWN,   [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_tactical(PRO_LANCE,  [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_tactical(PRO_KNIGHT, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_tactical(PRO_SILVER, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_tactical(HORSE,      [&](Square sq) { return bb::horse_attacks(sq, occ); });
+    gen_tactical(DRAGON,     [&](Square sq) { return bb::dragon_attacks(sq, occ); });
+}
+
 } // namespace
 
 void generate_legal(const Position& pos, MoveList& list) {
@@ -192,6 +262,14 @@ void generate_legal(const Position& pos, MoveList& list) {
         generate_legal_for_color<BLACK>(pos, list);
     } else {
         generate_legal_for_color<WHITE>(pos, list);
+    }
+}
+
+void generate_captures(const Position& pos, MoveList& list) {
+    if (pos.side_to_move() == BLACK) {
+        generate_captures_for_color<BLACK>(pos, list);
+    } else {
+        generate_captures_for_color<WHITE>(pos, list);
     }
 }
 
