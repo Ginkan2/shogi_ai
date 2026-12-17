@@ -273,6 +273,172 @@ void generate_captures(const Position& pos, MoveList& list) {
     }
 }
 
+namespace {
+
+template <Color Us>
+Move find_mate_in_1_for_color(const Position& pos) {
+    constexpr Color Them = ~Us;
+    const Square them_ksq = pos.king_square(Them);
+    if (them_ksq == SQ_NONE || pos.in_check()) {
+        return Move::none();
+    }
+
+    const Square our_ksq = pos.king_square(Us);
+    const Bitboard occ = pos.occupied();
+    const Bitboard empty = pos.empty_bb();
+    const Bitboard king_zone = bb::king_attacks(them_ksq);
+    const Bitboard them_pieces = pos.pieces(Them);
+    const Bitboard them_pinned = pos.pinned(Them);
+    const Bitboard our_pinned = pos.pinned(Us);
+    const Bitboard rank_last = (Us == BLACK) ? bb::rank_bb(RANK_1) : bb::rank_bb(RANK_9);
+    const Bitboard rank_last2 = rank_last | ((Us == BLACK) ? bb::rank_bb(RANK_2) : bb::rank_bb(RANK_8));
+
+    // Helper: check whether dropping piece `pt` at `to` (which checks `them_ksq` with no interposition)
+    // leaves `them` with zero legal responses.
+    auto is_contact_drop_mate = [&](PieceType pt, Square to) -> bool {
+        // 1. If contact check (not knight), `to` must be defended by `us` so opponent King can't capture it
+        if (pt != KNIGHT && pos.attackers_to(Us, to, occ).none()) {
+            return false;
+        }
+        // 2. Can any non-King piece of `them` legally capture `to`?
+        Bitboard capturers = pos.attackers_to(Them, to, occ) & ~bb::square_bb(them_ksq);
+        while (capturers.any()) {
+            const Square csq = capturers.pop_lsb();
+            if (!them_pinned.test(csq) || bb::aligned(them_ksq, csq, to)) {
+                return false;
+            }
+        }
+        // 3. Can `them_ksq` escape to any adjacent square?
+        const Bitboard occ_after = (occ ^ bb::square_bb(them_ksq)) | bb::square_bb(to);
+        Bitboard escapes = (king_zone & ~them_pieces) & ~bb::piece_attacks(Us, pt, to, occ_after);
+        if (pt != KNIGHT) {
+            escapes &= ~bb::square_bb(to); // Already verified defended above
+        }
+        while (escapes.any()) {
+            const Square esq = escapes.pop_lsb();
+            if (pos.attackers_to(Us, esq, occ_after).none()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // --- 1. Fast drop mates (GOLD, ROOK, SILVER, BISHOP, LANCE, KNIGHT; never PAWN = uchifuzume) ---
+    const Hand h = pos.hand(Us);
+    if (!h.empty()) {
+        if (h.has(GOLD)) {
+            Bitboard cands = bb::gold_attacks(Them, them_ksq) & empty;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(GOLD, to)) return Move::make_drop(GOLD, to, Us);
+            }
+        }
+        if (h.has(ROOK)) {
+            Bitboard cands = bb::rook_attacks(them_ksq, occ) & king_zone & empty;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(ROOK, to)) return Move::make_drop(ROOK, to, Us);
+            }
+        }
+        if (h.has(SILVER)) {
+            Bitboard cands = bb::silver_attacks(Them, them_ksq) & empty;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(SILVER, to)) return Move::make_drop(SILVER, to, Us);
+            }
+        }
+        if (h.has(BISHOP)) {
+            Bitboard cands = bb::bishop_attacks(them_ksq, occ) & king_zone & empty;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(BISHOP, to)) return Move::make_drop(BISHOP, to, Us);
+            }
+        }
+        if (h.has(LANCE)) {
+            Bitboard cands = bb::pawn_attacks(Them, them_ksq) & empty & ~rank_last;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(LANCE, to)) return Move::make_drop(LANCE, to, Us);
+            }
+        }
+        if (h.has(KNIGHT)) {
+            Bitboard cands = bb::knight_attacks(Them, them_ksq) & empty & ~rank_last2;
+            while (cands.any()) {
+                const Square to = cands.pop_lsb();
+                if (is_contact_drop_mate(KNIGHT, to)) return Move::make_drop(KNIGHT, to, Us);
+            }
+        }
+    }
+
+    // --- 2. Fast contact board-move mates onto squares adjacent to `them_ksq` ---
+    Bitboard adj_targets = king_zone & ~pos.pieces(Us);
+    while (adj_targets.any()) {
+        const Square to = adj_targets.pop_lsb();
+        Bitboard movers = pos.attackers_to(Us, to, occ);
+        if (our_ksq != SQ_NONE) {
+            movers &= ~bb::square_bb(our_ksq); // King cannot move adjacent to opponent King
+        }
+        while (movers.any()) {
+            const Square from = movers.pop_lsb();
+            // Check our own pin constraint
+            if (our_pinned.test(from) && !bb::aligned(our_ksq, from, to)) {
+                continue;
+            }
+
+            const Piece moved = pos.piece_on(from);
+            const PieceType pt = type_of(moved);
+            const bool can_prom = can_promote(pt) && (is_promotion_zone(Us, from) || is_promotion_zone(Us, to));
+
+            const Bitboard occ_no_from = (occ ^ bb::square_bb(from)) | bb::square_bb(to);
+
+            // Conservative zero-false-positive check: `to` must remain defended by another `us` piece,
+            // and no non-King `them` piece (excluding a captured piece at `to`) may attack `to`.
+            if ((pos.attackers_to(Us, to, occ_no_from) & ~bb::square_bb(from)).none()) {
+                continue;
+            }
+            if ((pos.attackers_to(Them, to, occ_no_from) & ~bb::square_bb(them_ksq) & ~bb::square_bb(to)).any()) {
+                continue;
+            }
+
+            const Bitboard occ_king_gone = occ_no_from ^ bb::square_bb(them_ksq);
+            const Bitboard base_escapes = king_zone & ~them_pieces & ~bb::square_bb(to);
+
+            auto check_placed = [&](bool promote) -> bool {
+                const PieceType placed_pt = promote ? promote_piece_type(pt) : pt;
+                if (!bb::piece_attacks(Us, placed_pt, to, occ_no_from).test(them_ksq)) {
+                    return false;
+                }
+                Bitboard escapes = base_escapes & ~bb::piece_attacks(Us, placed_pt, to, occ_king_gone);
+                while (escapes.any()) {
+                    const Square esq = escapes.pop_lsb();
+                    if ((pos.attackers_to(Us, esq, occ_king_gone) & ~bb::square_bb(from)).none()) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (can_prom && check_placed(true)) {
+                return Move::make_move(from, to, moved, pos.piece_on(to), true);
+            }
+            if (!must_promote(Us, pt, to) && check_placed(false)) {
+                return Move::make_move(from, to, moved, pos.piece_on(to), false);
+            }
+        }
+    }
+
+    return Move::none();
+}
+
+} // namespace
+
+Move find_mate_in_1(const Position& pos) {
+    if (pos.side_to_move() == BLACK) {
+        return find_mate_in_1_for_color<BLACK>(pos);
+    }
+    return find_mate_in_1_for_color<WHITE>(pos);
+}
+
 bool is_legal_move(const Position& pos, Move m) {
     if (m.is_none()) return false;
     MoveList list;

@@ -15,7 +15,7 @@ enum TTBound : uint8_t {
     BOUND_EXACT = 3  // Exact PV score
 };
 
-// Compact 16-byte transposition table entry (4 entries per 64B cache line)
+// Compact 16-byte transposition table entry
 struct TTEntry {
     Key key = 0;
     uint32_t move_raw = 0;
@@ -28,7 +28,15 @@ struct TTEntry {
     Move move() const { return Move(move_raw); }
 };
 
-static_assert(sizeof(TTEntry) == 16, "TTEntry should be 16 bytes");
+static_assert(sizeof(TTEntry) == 16, "TTEntry must be 16 bytes");
+
+// 4-way set-associative cluster fitting into a single 64-byte CPU cache line
+struct alignas(64) TTCluster {
+    static constexpr size_t WAYS = 4;
+    TTEntry entries[WAYS];
+};
+
+static_assert(sizeof(TTCluster) == 64, "TTCluster must be 64 bytes (1 cache line)");
 
 class TranspositionTable {
 public:
@@ -38,19 +46,19 @@ public:
     void clear();
     void new_search();
 
-    // Probe TT for `key`. Returns pointer to matching entry or nullptr on miss.
+    // Probe 4-way cluster for `key`. Returns matching entry or nullptr on miss.
     const TTEntry* probe(Key key) const;
 
-    // Store entry with depth-preferred + age-aware replacement policy.
+    // Store entry into 4-way cluster with age + depth-preferred replacement.
     void store(Key key, Move best_move, Score score, int depth, TTBound bound);
 
     // Estimate occupancy permille (0..1000) for USI `info hashfull`.
     int hashfull() const;
 
-    size_t size() const { return entries_.size(); }
+    size_t entry_count() const { return clusters_.size() * TTCluster::WAYS; }
 
 private:
-    std::vector<TTEntry> entries_;
+    std::vector<TTCluster> clusters_;
     size_t mask_ = 0;
     uint8_t generation_ = 1;
 };

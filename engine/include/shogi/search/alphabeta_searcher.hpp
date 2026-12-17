@@ -33,7 +33,7 @@ private:
 
     Score qsearch(Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta);
 
-    int score_move(Color us, Move m, Move tt_move, int ply) const;
+    int score_move(const Position& pos, Color us, Move m, Move tt_move, int ply) const;
     void update_quiet_heuristics(Color us, Move m, int depth, int ply);
 
     bool should_stop();

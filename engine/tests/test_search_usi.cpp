@@ -399,3 +399,111 @@ TEST(SearcherTest, MctsRespectsMovetimeAndRunsFast) {
     EXPECT_GT(res.nodes, 20000ULL);
 }
 
+TEST(TTTest, FourWayClusterPreservesFourCollidingKeys) {
+    TranspositionTable tt(1);
+    const size_t num_clusters = tt.entry_count() / TTCluster::WAYS;
+    const Key base = 0x0000000000001234ULL;
+
+    for (size_t i = 0; i < TTCluster::WAYS; ++i) {
+        const Key k = base + static_cast<Key>(i * num_clusters);
+        tt.store(k, Move::make_drop(GOLD, static_cast<Square>(SQ_51 + i), BLACK),
+                 static_cast<Score>(100 + i * 10), static_cast<int>(4 + i), BOUND_EXACT);
+    }
+
+    for (size_t i = 0; i < TTCluster::WAYS; ++i) {
+        const Key k = base + static_cast<Key>(i * num_clusters);
+        const TTEntry* e = tt.probe(k);
+        ASSERT_NE(e, nullptr) << "Evicted colliding key " << i;
+        EXPECT_EQ(e->score, static_cast<Score>(100 + i * 10));
+        EXPECT_EQ(e->depth, static_cast<int>(4 + i));
+    }
+}
+
+TEST(SeeTest, ShogiCapturesTradesAndXrays) {
+    Position pos;
+    StateInfo st;
+
+    // 1. Bishop takes pawn defended by Silver -> clearly losing (-1535)
+    ASSERT_TRUE(pos.set_sfen("4k4/9/5s3/5p3/9/9/9/1B7/4K4 b - 1", st));
+    Move b_takes_p = pos.parse_usi_move("8h4d");
+    ASSERT_FALSE(b_takes_p.is_none());
+    EXPECT_FALSE(pos.see_ge(b_takes_p, 0));
+    EXPECT_TRUE(pos.see_ge(b_takes_p, -2000));
+
+    // 2. Rook takes undefended Rook -> clearly winning (+2050)
+    ASSERT_TRUE(pos.set_sfen("4k4/9/9/9/4r4/9/4R4/9/4K4 b - 1", st));
+    Move r_takes_r = pos.parse_usi_move("5g5e");
+    EXPECT_TRUE(pos.see_ge(r_takes_r, 0));
+    EXPECT_TRUE(pos.see_ge(r_takes_r, 2000));
+
+    // 3. Equal Rook trade (White Rook on 5e defended by White Rook on 5c) -> 0 >= 0, but NOT >= 1
+    ASSERT_TRUE(pos.set_sfen("4k4/9/4r4/9/4r4/9/4R4/9/4K4 b - 1", st));
+    EXPECT_TRUE(pos.see_ge(pos.parse_usi_move("5g5e"), 0));
+    EXPECT_FALSE(pos.see_ge(pos.parse_usi_move("5g5e"), 1));
+
+    // 4. X-ray battery: Black Gold on 5f + x-ray Black Rook on 5g vs White Silver on 5e defended by White Gold on 5d.
+    //    G takes S (+1125), G takes G (-1230), x-ray R takes G (+1230) -> net +1125!
+    //    (Without the x-ray Rook behind 5f, net would be -105 < 0!)
+    ASSERT_TRUE(pos.set_sfen("4k4/9/9/4g4/4s4/4G4/4R4/9/4K4 b - 1", st));
+    Move g_takes_s = pos.parse_usi_move("5f5e");
+    EXPECT_TRUE(pos.see_ge(g_takes_s, 0));
+    EXPECT_TRUE(pos.see_ge(g_takes_s, 1000));
+
+    // Confirm without the x-ray Rook on 5g it is indeed losing (-105 < 0)
+    ASSERT_TRUE(pos.set_sfen("4k4/9/9/4g4/4s4/4G4/9/9/4K4 b - 1", st));
+    EXPECT_FALSE(pos.see_ge(pos.parse_usi_move("5f5e"), 0));
+}
+
+TEST(Mate1PlyTest, DropBoardMatesAndZeroFalsePositives) {
+    Position pos;
+    StateInfo st;
+
+    // 1. Gold drop mate (頭金)
+    ASSERT_TRUE(pos.set_sfen("3lkl3/3l1l3/4G4/9/9/9/9/9/4K4 b G 1", st));
+    Move m1 = find_mate_in_1(pos);
+    EXPECT_EQ(m1.to_usi(), "G*5b");
+
+    // 2. Uchifuzume (only Pawn in hand) -> MUST return Move::none()!
+    ASSERT_TRUE(pos.set_sfen("3lkl3/3l1l3/4G4/9/9/9/9/9/4K4 b P 1", st));
+    EXPECT_TRUE(find_mate_in_1(pos).is_none());
+
+    // 3. Board move mate: Black Gold at 4c or 5c moves to 5b defended by the other Gold
+    ASSERT_TRUE(pos.set_sfen("3lkl3/3l1l3/4GG3/9/9/9/9/9/4K4 b - 1", st));
+    Move m3 = find_mate_in_1(pos);
+    EXPECT_TRUE(m3.to_usi() == "4c5b" || m3.to_usi() == "5c5b");
+
+    // 4. Not mate when White Silver at 4a can capture 5b
+    ASSERT_TRUE(pos.set_sfen("3lks3/3l1l3/4G4/9/9/9/9/9/4K4 b G 1", st));
+    EXPECT_TRUE(find_mate_in_1(pos).is_none());
+
+    // 5. Zero-false-positive sweep across complex tactical positions & children
+    const std::vector<std::string> sfens = {
+        "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
+        "7sk/6G2/p7P/9/9/9/9/9/4K4 b RG 1",
+        "4k4/4r4/4P4/2b3B2/9/9/4p4/4R4/4K4 b RBGSLNP2p 1",
+    };
+    for (const auto& s : sfens) {
+        ASSERT_TRUE(pos.set_sfen(s, st));
+        MoveList legal;
+        generate_legal(pos, legal);
+        StateInfo child_st;
+        for (Move mv : legal) {
+            pos.do_move(mv, child_st);
+            if (!pos.in_check()) {
+                Move mate = find_mate_in_1(pos);
+                if (!mate.is_none()) {
+                    ASSERT_TRUE(is_legal_move(pos, mate)) << "Illegal mate1ply " << mate.to_usi();
+                    StateInfo mst;
+                    pos.do_move(mate, mst);
+                    MoveList replies;
+                    generate_legal(pos, replies);
+                    EXPECT_TRUE(replies.empty()) << "False positive mate1ply " << mate.to_usi();
+                    EXPECT_TRUE(pos.in_check()) << "Non-check mate1ply " << mate.to_usi();
+                    pos.undo_move(mate);
+                }
+            }
+            pos.undo_move(mv);
+        }
+    }
+}
+

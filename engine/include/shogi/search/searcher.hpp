@@ -48,6 +48,9 @@ struct SearchConfig {
     bool use_pvs = true;
     bool use_null_move = true;
     bool use_lmr = true;
+    bool use_see = true;
+    bool use_mate1ply = true;
+    bool use_futility = true;
     uint64_t rng_seed = 0; // 0 = non-deterministic seed
 };
 

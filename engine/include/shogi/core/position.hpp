@@ -91,6 +91,9 @@ public:
     // Checks 4-fold repetition (千日手) and perpetual check repetition (連続王手の千日手).
     RepetitionState is_repetition(int max_ply = 1024) const;
 
+    // Shogi Static Exchange Evaluation: returns true if swap-off net gain >= threshold.
+    bool see_ge(Move m, Score threshold = 0) const;
+
     // Parse a USI move string (e.g. "7g7f", "2b8h+", "P*5e") into a full Move in this position.
     // Returns Move::none() if malformed or invalid piece/square.
     Move parse_usi_move(std::string_view usi_str) const;

@@ -107,6 +107,9 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << "option name UsePVS type check default " << (config_.use_pvs ? "true" : "false") << '\n';
     oss << "option name UseNullMove type check default " << (config_.use_null_move ? "true" : "false") << '\n';
     oss << "option name UseLMR type check default " << (config_.use_lmr ? "true" : "false") << '\n';
+    oss << "option name UseSEE type check default " << (config_.use_see ? "true" : "false") << '\n';
+    oss << "option name UseMate1Ply type check default " << (config_.use_mate1ply ? "true" : "false") << '\n';
+    oss << "option name UseFutility type check default " << (config_.use_futility ? "true" : "false") << '\n';
     oss << "usiok";
     write_line(out, oss.str());
 }
@@ -167,6 +170,12 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         config_.use_null_move = parse_bool(value);
     } else if (name == "UseLMR") {
         config_.use_lmr = parse_bool(value);
+    } else if (name == "UseSEE") {
+        config_.use_see = parse_bool(value);
+    } else if (name == "UseMate1Ply") {
+        config_.use_mate1ply = parse_bool(value);
+    } else if (name == "UseFutility") {
+        config_.use_futility = parse_bool(value);
     }
 }
 

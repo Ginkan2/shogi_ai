@@ -68,14 +68,19 @@ void AlphaBetaSearcher::clear() {
     }
 }
 
-int AlphaBetaSearcher::score_move(Color us, Move m, Move tt_move, int ply) const {
+int AlphaBetaSearcher::score_move(const Position& pos, Color us, Move m, Move tt_move, int ply) const {
     if (!tt_move.is_none() && m == tt_move) {
         return 2000000;
     }
     if (m.is_capture()) {
         const Score victim = MaterialEvaluator::piece_value(type_of(m.captured_piece()));
         const Score attacker = MaterialEvaluator::piece_value(type_of(m.moved_piece()));
-        return 1000000 + victim * 10 - attacker + (m.is_promote() ? 5000 : 0);
+        const int mvv_lva = victim * 10 - attacker + (m.is_promote() ? 5000 : 0);
+        if (!config_.use_see || m.is_promote() || pos.see_ge(m, 0)) {
+            return 1000000 + mvv_lva;
+        }
+        // Order losing captures below quiet moves
+        return -100000 + mvv_lva;
     }
     if (m.is_promote()) {
         return 900000;
@@ -209,7 +214,7 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
     std::array<int, MAX_MOVES> scores;
     const Color us = pos.side_to_move();
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(us, moves[i], Move::none(), ply);
+        scores[i] = score_move(pos, us, moves[i], Move::none(), ply);
     }
 
     StateInfo st;
@@ -217,10 +222,13 @@ Score AlphaBetaSearcher::qsearch(Position& pos, IEvaluator& eval, int ply, Score
         pick_best(moves, scores, i);
         const Move m = moves[i];
 
-        // Delta pruning for hopeless non-promoting captures when not in check
+        // Delta + SEE pruning for hopeless/losing non-promoting captures when not in check
         if (!in_check && m.is_capture() && !m.is_promote()) {
             const Score delta = MaterialEvaluator::piece_value(type_of(m.captured_piece())) + 250;
             if (stand_pat + delta < alpha) {
+                continue;
+            }
+            if (config_.use_see && scores[i] < 0) {
                 continue;
             }
         }
@@ -327,11 +335,47 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
 
     ++nodes_;
 
-    // 4. Null Move Pruning (non-PV, not in check, sufficient depth)
-    if (config_.use_null_move && allow_null && !is_pv && !in_check
-        && depth >= 3 && !is_root && beta < SCORE_MATE_IN_MAX_PLY) {
-        const Score static_eval = eval.evaluate(pos);
-        if (static_eval >= beta) {
+    // 4. Fast 1-ply mate check (when not in check at shallow depths)
+    if (config_.use_mate1ply && !is_root && !in_check && depth <= 3) {
+        const Move mate_move = find_mate_in_1(pos);
+        if (!mate_move.is_none()) {
+            const Score mate_score = SCORE_MATE - ply - 1;
+            pv_table_[ply][0] = mate_move;
+            pv_len_[ply] = 1;
+            if (config_.use_tt) {
+                tt_.store(pos_key, mate_move, score_to_tt(mate_score, ply), depth, BOUND_EXACT);
+            }
+            return mate_score;
+        }
+    }
+
+    // Compute static evaluation once for pruning decisions on non-PV, non-check nodes
+    Score static_eval = -SCORE_INFINITE;
+    const bool can_prune = (!is_pv && !in_check && !is_root);
+    if (can_prune) {
+        static_eval = eval.evaluate(pos);
+
+        // 4a. Reverse Futility Pruning (Static Null Move Pruning)
+        if (config_.use_futility && depth <= 5 && beta < SCORE_MATE_IN_MAX_PLY) {
+            const Score rfp_margin = 120 * depth;
+            if (static_eval - rfp_margin >= beta) {
+                return static_eval - rfp_margin;
+            }
+        }
+
+        // 4b. Razoring (shallow fail-low verification via qsearch)
+        if (config_.use_futility && config_.use_quiescence && depth <= 2
+            && alpha > -SCORE_MATE_IN_MAX_PLY && static_eval + 260 * depth <= alpha) {
+            const Score q = qsearch(pos, eval, ply, alpha, beta);
+            if (aborted_) return 0;
+            if (q <= alpha) {
+                return q;
+            }
+        }
+
+        // 4c. Null Move Pruning
+        if (config_.use_null_move && allow_null && depth >= 3
+            && beta < SCORE_MATE_IN_MAX_PLY && static_eval >= beta) {
             const int R = 2 + depth / 6;
             StateInfo null_st;
             pos.do_null_move(null_st);
@@ -357,22 +401,47 @@ Score AlphaBetaSearcher::negamax(Position& pos, IEvaluator& eval, int depth, int
     const Color us = pos.side_to_move();
     std::array<int, MAX_MOVES> scores;
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(us, moves[i], tt_move, ply);
+        scores[i] = score_move(pos, us, moves[i], tt_move, ply);
     }
 
     const Score orig_alpha = alpha;
     Score best_score = -SCORE_INFINITE;
     Move best_move = Move::none();
     StateInfo st;
+    int quiet_searched = 0;
 
     for (size_t i = 0; i < moves.size(); ++i) {
         pick_best(moves, scores, i);
         const Move m = moves[i];
+        const bool is_quiet = !m.is_capture() && !m.is_promote();
+
+        // Pre-move SEE pruning for clearly losing captures at shallow depths
+        if (can_prune && config_.use_see && i > 0 && depth <= 4
+            && m.is_capture() && !m.is_promote() && best_score > -SCORE_MATE_IN_MAX_PLY) {
+            if (!pos.see_ge(m, -120 * depth)) {
+                continue;
+            }
+        }
 
         pos.do_move(m, st);
+        const bool gives_check = pos.in_check();
+
+        // Move-level Futility Pruning & Late Move Pruning (quiet, non-checking moves only)
+        if (can_prune && config_.use_futility && i > 0 && is_quiet && !gives_check
+            && depth <= 3 && best_score > -SCORE_MATE_IN_MAX_PLY) {
+            const int lmp_limit = 6 + depth * depth * 3;
+            if (quiet_searched >= lmp_limit || static_eval + 140 * depth <= alpha) {
+                pos.undo_move(m);
+                continue;
+            }
+        }
+
+        if (is_quiet) {
+            ++quiet_searched;
+        }
+
         eval.on_do_move(pos, m);
 
-        const bool gives_check = pos.in_check();
         Score score = 0;
 
         if (i == 0 || !config_.use_pvs) {
@@ -493,6 +562,32 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
 
     result.best_move = root_moves[0];
     result.pv = {root_moves[0]};
+
+    // Instant root 1-ply mate shortcut (unless infinite analysis)
+    if (config_.use_mate1ply && !limits.infinite && !pos.in_check()) {
+        const Move mate1 = find_mate_in_1(pos);
+        if (!mate1.is_none()) {
+            result.best_move = mate1;
+            result.score = SCORE_MATE - 1;
+            result.depth = 1;
+            result.nodes = 1;
+            result.pv = {mate1};
+            result.time_ms = elapsed_ms();
+            if (on_info) {
+                SearchInfo info;
+                info.depth = 1;
+                info.seldepth = 1;
+                info.score = result.score;
+                info.nodes = 1;
+                info.time_ms = result.time_ms;
+                info.nps = 1000;
+                info.hashfull = config_.use_tt ? tt_.hashfull() : 0;
+                info.pv = result.pv;
+                on_info(info);
+            }
+            return result;
+        }
+    }
 
     eval.on_set_position(pos);
 

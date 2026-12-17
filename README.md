@@ -19,8 +19,8 @@
   - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
   - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（Dual-Perspective Material-Residual NNUE `2344 -> 128x2 -> 32 -> 1`、AVX2 SIMD 差分アキュムレータ＋FMA 推論）**
 - **疎結合な探索部 (`search/`):**
-  - `alphabeta`（反復深化・Aspiration Windows・置換表・静止探索・PVS・Null Move Pruning・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
-  - `mcts`（PUCT Monte Carlo Tree Search — 任意の `IEvaluator` を Value 関数として利用可能）
+  - `alphabeta`（反復深化・Aspiration Windows・4-way 64B 置換表・静止探索＋SEE・1手詰み判定 `mate1ply`・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
+  - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
   - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
@@ -101,7 +101,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 | `Evaluator` | combo | `pst` | 評価関数 (`pst` / `material` / `nnue`) |
 | `EvalFile` | string | `<empty>` | `Evaluator=nnue` 時に読み込む `.nnue` ファイルパス |
 | `Hash` | spin | `64` | 置換表サイズ (MB, 1–4096) |
-| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` | check | `true` | 各探索手法の個別 ON/OFF（アブレーション実験用） |
+| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` / `UseSEE` / `UseMate1Ply` / `UseFutility` | check | `true` | 各探索手法の個別 ON/OFF（アブレーション実験用） |
 
 ### CUI で人間 vs AI 対局
 
@@ -145,10 +145,12 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(5)` = `19,861,490` nodes（約 0.13秒 / **約 1.57 億 NPS**）
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（シングルスレッド / 250ms）:**
-  - `AlphaBeta` + `O(1) 差分 PST`: **約 7.25M NPS** / 平均到達深さ **8.20**（sel **17.90**） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta` + `AVX2 差分 NNUE (2344->128x2->32->1)`: **約 1.10M NPS** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（探索強化パック適用）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta` + `AVX2 差分 NNUE (2344->128x2->32->1)`: **約 1.10〜1.32M NPS** / 戦術・詰み **4/4 (100%)**
+  - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
 - **強さ検証（12戦型ペア開始局面・12並列）:**
   - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
+  - `探索強化パック (SEE + 1手詰み + RFP/Futility/LMP)` ON vs OFF（100ms/手・48局）: **+34 -12 =2（72.9%、+172.0 ± 114.0 Elo）**
   - `NNUE（4,000局自己対局・蒸留学習）` vs `PST`（同一 10,000 ノード/手）: **+14 -10 =0（58.3%、+58.5 Elo）**
 
 ---

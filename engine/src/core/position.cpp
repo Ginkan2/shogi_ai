@@ -509,6 +509,114 @@ RepetitionState Position::is_repetition(int max_ply) const {
     return RepetitionState::NONE;
 }
 
+bool Position::see_ge(Move m, Score threshold) const {
+    // Capture value in Shogi = opponent's board piece value + our gained hand piece value
+    static constexpr Score SEE_CAPTURE_VAL[PIECE_TYPE_NB] = {
+        0,      // NO_PIECE_TYPE
+        205,    // PAWN       (100 + 105)
+        715,    // LANCE      (350 + 365)
+        820,    // KNIGHT     (400 + 420)
+        1125,   // SILVER     (550 + 575)
+        1740,   // BISHOP     (850 + 890)
+        2050,   // ROOK       (1000 + 1050)
+        1230,   // GOLD       (600 + 630)
+        20000,  // KING
+        705,    // PRO_PAWN   (600 + 105)
+        965,    // PRO_LANCE  (600 + 365)
+        1020,   // PRO_KNIGHT (600 + 420)
+        1175,   // PRO_SILVER (600 + 575)
+        2040,   // HORSE      (1150 + 890)
+        2350    // DRAGON     (1300 + 1050)
+    };
+
+    static constexpr Score SEE_PROMO_GAIN[PIECE_TYPE_NB] = {
+        0, 500, 250, 200, 50, 300, 300, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+
+    // Order in which attackers are picked (least valuable first)
+    static constexpr PieceType LVA_ORDER[14] = {
+        PAWN, PRO_PAWN, LANCE, KNIGHT, PRO_LANCE, PRO_KNIGHT,
+        SILVER, PRO_SILVER, GOLD, BISHOP, HORSE, ROOK, DRAGON, KING
+    };
+
+    const Color us = side_to_move_;
+    const Square to = m.to();
+
+    PieceType next_victim = m.is_drop()
+                                ? m.drop_piece_type()
+                                : (m.is_promote() ? promote_piece_type(type_of(m.moved_piece()))
+                                                  : type_of(m.moved_piece()));
+
+    Score swap = (m.is_capture() ? SEE_CAPTURE_VAL[type_of(m.captured_piece())] : 0)
+               + (m.is_promote() ? SEE_PROMO_GAIN[type_of(m.moved_piece())] : 0)
+               - threshold;
+    if (swap < 0) return false;
+
+    swap = SEE_CAPTURE_VAL[next_victim] - swap - 1;
+    if (swap < 0) return true;
+
+    Bitboard occ = occupied();
+    if (!m.is_drop()) {
+        occ.reset(m.from());
+    }
+    occ.set(to);
+
+    Bitboard attackers = attackers_to(BLACK, to, occ) | attackers_to(WHITE, to, occ);
+    Color stm = ~us;
+    int res = 1; // 1 = `us` currently meets threshold
+
+    const Bitboard orth_sliders = by_type_bb_[ROOK] | by_type_bb_[DRAGON];
+    const Bitboard diag_sliders = by_type_bb_[BISHOP] | by_type_bb_[HORSE];
+    const Bitboard b_lances = pieces(BLACK, LANCE);
+    const Bitboard w_lances = pieces(WHITE, LANCE);
+
+    while (true) {
+        attackers &= occ;
+        const Bitboard stm_att = attackers & by_color_bb_[stm];
+        if (stm_att.none()) break;
+
+        // Pick least valuable attacker of `stm`
+        PieceType pt = KING;
+        Square from = SQ_NONE;
+        for (PieceType candidate : LVA_ORDER) {
+            Bitboard bb = stm_att & by_type_bb_[candidate];
+            if (bb.any()) {
+                pt = candidate;
+                from = bb.lsb();
+                break;
+            }
+        }
+
+        occ.reset(from);
+        res ^= 1;
+
+        swap = SEE_CAPTURE_VAL[pt] - swap - 1;
+        if (swap < 0) {
+            // If `stm` captured with King while opponent still has an attacker, `stm` cannot legally do so
+            if (pt == KING && (attackers & occ & by_color_bb_[~stm]).any()) {
+                res ^= 1;
+            }
+            break;
+        }
+
+        // Reveal x-ray sliding attackers behind `from`
+        if (pt == PAWN || pt == LANCE || pt == GOLD || pt == PRO_PAWN || pt == PRO_LANCE
+            || pt == PRO_KNIGHT || pt == PRO_SILVER || pt == ROOK || pt == DRAGON || pt == KING) {
+            attackers |= (bb::rook_attacks(to, occ) & orth_sliders)
+                       | (bb::lance_attacks(WHITE, to, occ) & b_lances)
+                       | (bb::lance_attacks(BLACK, to, occ) & w_lances);
+        }
+        if (pt == SILVER || pt == BISHOP || pt == HORSE || pt == GOLD || pt == PRO_PAWN
+            || pt == PRO_LANCE || pt == PRO_KNIGHT || pt == PRO_SILVER || pt == KING) {
+            attackers |= (bb::bishop_attacks(to, occ) & diag_sliders);
+        }
+
+        stm = ~stm;
+    }
+
+    return res != 0;
+}
+
 Move Position::parse_usi_move(std::string_view s) const {
     if (s.size() < 4 || s.size() > 5) return Move::none();
 
