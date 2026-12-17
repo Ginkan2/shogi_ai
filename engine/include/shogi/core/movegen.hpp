@@ -22,6 +22,7 @@ public:
     size_t size() const { return size_; }
     bool empty() const { return size_ == 0; }
 
+    Move& operator[](size_t i) { return moves_[i]; }
     Move operator[](size_t i) const { return moves_[i]; }
     Move* begin() { return moves_; }
     Move* end() { return moves_ + size_; }

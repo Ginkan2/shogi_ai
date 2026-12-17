@@ -1,0 +1,94 @@
+#pragma once
+
+#include "shogi/core/position.hpp"
+#include "shogi/core/types.hpp"
+#include "shogi/eval/evaluator.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace shogi {
+
+inline constexpr Score SCORE_INFINITE = 32000;
+inline constexpr Score SCORE_MATE = 30000;
+inline constexpr Score SCORE_MATE_IN_MAX_PLY = 29000;
+inline constexpr Score SCORE_DRAW = 0;
+inline constexpr int MAX_PLY = 128;
+
+inline constexpr bool is_mate_score(Score s) {
+    return s >= SCORE_MATE_IN_MAX_PLY || s <= -SCORE_MATE_IN_MAX_PLY;
+}
+
+// Convert mate score to plies to mate (+N if winning in N plies, -N if losing in N plies)
+inline constexpr int mate_distance_plies(Score s) {
+    return (s > 0) ? (SCORE_MATE - s) : -(SCORE_MATE + s);
+}
+
+struct SearchLimits {
+    int depth = 0;                 // 0 = unlimited
+    uint64_t nodes = 0;            // 0 = unlimited
+    int64_t movetime_ms = 0;       // 0 = unset
+    int64_t time_ms[COLOR_NB] = {0, 0};
+    int64_t inc_ms[COLOR_NB] = {0, 0};
+    int64_t byoyomi_ms = 0;
+    bool infinite = false;
+};
+
+// Configurable knobs for ablation experiments across search algorithms
+struct SearchConfig {
+    int max_depth = 64;
+    int hash_mb = 64;
+    bool use_tt = true;
+    bool use_quiescence = true;
+    bool use_null_move = true;
+    bool use_lmr = true;
+    uint64_t rng_seed = 0; // 0 = non-deterministic seed
+};
+
+struct SearchInfo {
+    int depth = 0;
+    int seldepth = 0;
+    Score score = 0;
+    uint64_t nodes = 0;
+    int64_t time_ms = 0;
+    uint64_t nps = 0;
+    std::vector<Move> pv;
+};
+
+struct SearchResult {
+    Move best_move = Move::none();
+    Move ponder_move = Move::none();
+    Score score = 0;
+    int depth = 0;
+    uint64_t nodes = 0;
+    int64_t time_ms = 0;
+    std::vector<Move> pv;
+};
+
+using InfoCallback = std::function<void(const SearchInfo&)>;
+
+// Abstract interface for pluggable search algorithms (Random, AlphaBeta, MCTS, etc.)
+class ISearcher {
+public:
+    virtual ~ISearcher() = default;
+
+    virtual std::string_view name() const = 0;
+    virtual void clear() {}
+
+    virtual SearchResult search(Position& pos,
+                                IEvaluator& eval,
+                                const SearchLimits& limits,
+                                const SearchConfig& config,
+                                const std::atomic<bool>& stop_flag,
+                                const InfoCallback& on_info) = 0;
+};
+
+std::unique_ptr<ISearcher> create_searcher(std::string_view name);
+std::vector<std::string> available_searchers();
+
+} // namespace shogi

@@ -1,0 +1,322 @@
+#include "shogi/usi/usi_engine.hpp"
+#include "shogi/core/bitboard.hpp"
+#include "shogi/core/movegen.hpp"
+#include "shogi/core/zobrist.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <sstream>
+
+namespace shogi {
+
+namespace {
+
+bool parse_bool(const std::string& v) {
+    return v == "true" || v == "1" || v == "on" || v == "yes";
+}
+
+std::string format_info(const SearchInfo& info) {
+    std::ostringstream oss;
+    oss << "info depth " << info.depth
+        << " seldepth " << info.seldepth;
+    if (is_mate_score(info.score)) {
+        const int plies = mate_distance_plies(info.score);
+        oss << " score mate " << (plies >= 0 ? "" : "") << plies;
+    } else {
+        oss << " score cp " << info.score;
+    }
+    oss << " nodes " << info.nodes
+        << " time " << info.time_ms
+        << " nps " << info.nps;
+    if (!info.pv.empty()) {
+        oss << " pv";
+        for (Move m : info.pv) {
+            oss << ' ' << m.to_usi();
+        }
+    }
+    return oss.str();
+}
+
+} // namespace
+
+UsiEngine::UsiEngine() {
+    bb::init();
+    zobrist::init();
+    state_history_.emplace_back();
+    pos_.set_startpos(state_history_.back());
+}
+
+UsiEngine::~UsiEngine() {
+    stop_search();
+}
+
+void UsiEngine::write_line(std::ostream& out, const std::string& line) {
+    std::lock_guard<std::mutex> lk(out_mutex_);
+    out << line << '\n' << std::flush;
+}
+
+void UsiEngine::stop_search() {
+    stop_flag_.store(true, std::memory_order_release);
+    if (search_thread_.joinable()) {
+        search_thread_.join();
+    }
+}
+
+void UsiEngine::ensure_components() {
+    if (!components_dirty_ && searcher_ && evaluator_) {
+        return;
+    }
+    searcher_ = create_searcher(searcher_name_);
+    if (!searcher_) {
+        searcher_ = create_searcher("alphabeta");
+    }
+    evaluator_ = create_evaluator(evaluator_name_);
+    if (!evaluator_) {
+        evaluator_ = create_evaluator("material");
+    }
+    if (!eval_file_.empty()) {
+        evaluator_->load_weights(eval_file_);
+    }
+    components_dirty_ = false;
+}
+
+void UsiEngine::handle_usi(std::ostream& out) {
+    std::ostringstream oss;
+    oss << "id name shogi_ai 0.2.0\n";
+    oss << "id author shogi_ai\n";
+
+    oss << "option name Searcher type combo default " << searcher_name_;
+    for (const auto& name : available_searchers()) {
+        oss << " var " << name;
+    }
+    oss << '\n';
+
+    oss << "option name Evaluator type combo default " << evaluator_name_;
+    for (const auto& name : available_evaluators()) {
+        oss << " var " << name;
+    }
+    oss << '\n';
+
+    oss << "option name Hash type spin default " << config_.hash_mb << " min 1 max 4096\n";
+    oss << "option name MaxDepth type spin default " << config_.max_depth << " min 1 max 128\n";
+    oss << "option name Seed type spin default " << config_.rng_seed << " min 0 max 2147483647\n";
+    oss << "option name EvalFile type string default <empty>\n";
+    oss << "option name UseTT type check default " << (config_.use_tt ? "true" : "false") << '\n';
+    oss << "option name UseQuiescence type check default " << (config_.use_quiescence ? "true" : "false") << '\n';
+    oss << "option name UseNullMove type check default " << (config_.use_null_move ? "true" : "false") << '\n';
+    oss << "option name UseLMR type check default " << (config_.use_lmr ? "true" : "false") << '\n';
+    oss << "usiok";
+    write_line(out, oss.str());
+}
+
+void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
+    stop_search();
+
+    std::string token, name, value;
+    bool reading_name = false;
+    bool reading_value = false;
+
+    while (iss >> token) {
+        if (token == "name") {
+            reading_name = true;
+            reading_value = false;
+        } else if (token == "value") {
+            reading_name = false;
+            reading_value = true;
+        } else if (reading_name) {
+            if (!name.empty()) name.push_back(' ');
+            name += token;
+        } else if (reading_value) {
+            if (!value.empty()) value.push_back(' ');
+            value += token;
+        }
+    }
+
+    if (name == "Searcher") {
+        if (create_searcher(value)) {
+            searcher_name_ = value;
+            components_dirty_ = true;
+        } else {
+            write_line(out, "info string Unknown Searcher: " + value);
+        }
+    } else if (name == "Evaluator") {
+        if (create_evaluator(value)) {
+            evaluator_name_ = value;
+            components_dirty_ = true;
+        } else {
+            write_line(out, "info string Unknown Evaluator: " + value);
+        }
+    } else if (name == "Hash") {
+        config_.hash_mb = std::clamp(std::stoi(value), 1, 4096);
+    } else if (name == "MaxDepth") {
+        config_.max_depth = std::clamp(std::stoi(value), 1, 128);
+    } else if (name == "Seed") {
+        config_.rng_seed = static_cast<uint64_t>(std::stoull(value));
+    } else if (name == "EvalFile") {
+        eval_file_ = (value == "<empty>") ? "" : value;
+        components_dirty_ = true;
+    } else if (name == "UseTT") {
+        config_.use_tt = parse_bool(value);
+    } else if (name == "UseQuiescence") {
+        config_.use_quiescence = parse_bool(value);
+    } else if (name == "UseNullMove") {
+        config_.use_null_move = parse_bool(value);
+    } else if (name == "UseLMR") {
+        config_.use_lmr = parse_bool(value);
+    }
+}
+
+void UsiEngine::handle_isready(std::ostream& out) {
+    stop_search();
+    ensure_components();
+    write_line(out, "readyok");
+}
+
+void UsiEngine::handle_usinewgame() {
+    stop_search();
+    ensure_components();
+    searcher_->clear();
+}
+
+void UsiEngine::handle_position(std::istringstream& iss) {
+    stop_search();
+
+    std::string token;
+    if (!(iss >> token)) return;
+
+    std::string sfen;
+    if (token == "startpos") {
+        sfen = std::string(STARTPOS_SFEN);
+        iss >> token; // consume "moves" if present
+    } else if (token == "sfen") {
+        std::string part;
+        while (iss >> part && part != "moves") {
+            if (!sfen.empty()) sfen.push_back(' ');
+            sfen += part;
+        }
+        token = part;
+    } else {
+        return;
+    }
+
+    state_history_.clear();
+    state_history_.emplace_back();
+    if (!pos_.set_sfen(sfen, state_history_.back())) {
+        // Fallback to startpos on malformed SFEN
+        state_history_.clear();
+        state_history_.emplace_back();
+        pos_.set_startpos(state_history_.back());
+        return;
+    }
+
+    if (token == "moves") {
+        std::string move_str;
+        while (iss >> move_str) {
+            Move m = pos_.parse_usi_move(move_str);
+            if (m.is_none() || !is_legal_move(pos_, m)) {
+                break;
+            }
+            state_history_.emplace_back();
+            pos_.do_move(m, state_history_.back());
+        }
+    }
+}
+
+void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
+    stop_search();
+    ensure_components();
+
+    SearchLimits limits;
+    std::string token;
+    while (iss >> token) {
+        if (token == "btime") {
+            iss >> limits.time_ms[BLACK];
+        } else if (token == "wtime") {
+            iss >> limits.time_ms[WHITE];
+        } else if (token == "binc") {
+            iss >> limits.inc_ms[BLACK];
+        } else if (token == "winc") {
+            iss >> limits.inc_ms[WHITE];
+        } else if (token == "byoyomi") {
+            iss >> limits.byoyomi_ms;
+        } else if (token == "depth") {
+            iss >> limits.depth;
+        } else if (token == "nodes") {
+            iss >> limits.nodes;
+        } else if (token == "movetime") {
+            iss >> limits.movetime_ms;
+        } else if (token == "infinite") {
+            limits.infinite = true;
+        } else if (token == "ponder") {
+            limits.infinite = true;
+        }
+    }
+
+    stop_flag_.store(false, std::memory_order_release);
+    current_search_infinite_ = limits.infinite;
+
+    search_thread_ = std::thread([this, limits, &out]() {
+        auto on_info = [this, &out](const SearchInfo& info) {
+            write_line(out, format_info(info));
+        };
+
+        SearchResult result = searcher_->search(pos_, *evaluator_, limits, config_, stop_flag_, on_info);
+
+        // Per USI specification, `go infinite` waits for `stop` before emitting bestmove
+        while (limits.infinite && !stop_flag_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        if (result.best_move.is_none()) {
+            write_line(out, "bestmove resign");
+        } else {
+            std::string line = "bestmove " + result.best_move.to_usi();
+            if (!result.ponder_move.is_none()) {
+                line += " ponder " + result.ponder_move.to_usi();
+            }
+            write_line(out, line);
+        }
+    });
+}
+
+void UsiEngine::loop(std::istream& in, std::ostream& out) {
+    std::string line;
+    while (std::getline(in, line)) {
+        // Strip trailing CR (for Windows/CRLF GUIs)
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        std::istringstream iss(line);
+        std::string cmd;
+        if (!(iss >> cmd)) continue;
+
+        if (cmd == "usi") {
+            handle_usi(out);
+        } else if (cmd == "isready") {
+            handle_isready(out);
+        } else if (cmd == "setoption") {
+            handle_setoption(iss, out);
+        } else if (cmd == "usinewgame") {
+            handle_usinewgame();
+        } else if (cmd == "position") {
+            handle_position(iss);
+        } else if (cmd == "go") {
+            handle_go(iss, out);
+        } else if (cmd == "stop") {
+            stop_search();
+        } else if (cmd == "quit") {
+            stop_search();
+            break;
+        } else if (cmd == "d") {
+            stop_search();
+            write_line(out, pos_.pretty());
+        }
+    }
+    if (current_search_infinite_) {
+        stop_search();
+    } else if (search_thread_.joinable()) {
+        search_thread_.join();
+    }
+}
+
+} // namespace shogi
