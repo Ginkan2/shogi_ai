@@ -9,36 +9,37 @@
 
 namespace shogi {
 
-// Dual-Perspective Shogi NNUE (2344 -> 128x2 -> 32 -> 1)
-// - Feature set per perspective (Black view & 180-deg rotated White view):
-//     Board pieces: 2 (us/them) * 14 (PieceType 1..14) * 81 squares = 2268
-//     Hand pieces (thermometer): 2 (us/them) * (18+4+4+4+2+2+4 = 38) = 76
-//     Total INPUT_DIM = 2344
-// - Layer 1 (Feature Transformer): int16 weights/biases, O(1) incremental accumulator with AVX2
-// - Activation: Clipped ReLU (CReLU)
-// - Layer 2 (256 -> 32) & Layer 3 (32 -> 1): float32/int16 AVX2 SIMD inference
+// King-Bucketed Dual-Perspective Material-Residual Shogi NNUE (SHOGINN3)
+// Architecture: (9 king buckets * 2344) -> 128x2 (int16 FT) -> 32 (int8 AVX2/VNNI) -> 1 (int16)
+// - 3x3 King buckets capture Shogi castle/enclosure geometry (矢倉/美濃/穴熊/居玉/入玉)
+// - 100% pure-integer AVX2 / AVX-VNNI forward pass (zero float ops in inference)
+// - O(1) incremental accumulator on >97% of moves; single-perspective refresh on bucket change
 struct NnueNetwork {
     static constexpr int BOARD_FEATS = 2 * 14 * SQ_NB; // 2268
     static constexpr int HAND_FEATS_PER_SIDE = 38;     // P:18, L:4, N:4, S:4, B:2, R:2, G:4
-    static constexpr int INPUT_DIM = BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 2344
+    static constexpr int BASE_DIM = BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 2344
+    static constexpr int NUM_BUCKETS = 9;              // 3x3 king grid
+    static constexpr int INPUT_DIM = NUM_BUCKETS * BASE_DIM; // 21096
     static constexpr int H1 = 128;
     static constexpr int H2 = 32;
 
-    static constexpr int16_t QA = 256; // Feature transformer quantization scale
+    // Pure-integer quantization constants (guaranteed overflow-free in maddubs/dpbusd)
+    static constexpr int16_t QA = 127; // FT activation range [0, 127] (uint8_t)
+    static constexpr int32_t QB = 64;  // L1 weight scale (int8_t in [-127, 127])
+    static constexpr int32_t QC = 64;  // L2 weight scale (int16_t)
     static constexpr float OUTPUT_SCALE = 400.0f;
 
-    // Layer 1 (quantized int16 for ultra-fast AVX2 incremental updates)
-    // Layout: ft_weights[feat * H1 + j]
+    // Layer 1 (Feature Transformer): int16 weights/biases
     std::vector<int16_t> ft_weights; // INPUT_DIM * H1
     alignas(32) std::array<int16_t, H1> ft_bias{};
 
-    // Layer 2: (2 * H1) -> H2 (float32, 32-byte aligned for AVX2 FMA)
-    alignas(32) std::array<std::array<float, 2 * H1>, H2> l1_weights{};
-    alignas(32) std::array<float, H2> l1_bias{};
+    // Layer 2: (2 * H1) -> H2 (quantized int8 weights, int32 biases scaled by QA * QB)
+    alignas(32) std::array<std::array<int8_t, 2 * H1>, H2> l1_weights{};
+    alignas(32) std::array<int32_t, H2> l1_bias{};
 
-    // Layer 3: H2 -> 1
-    alignas(32) std::array<float, H2> l2_weights{};
-    float l2_bias = 0.0f;
+    // Layer 3: H2 -> 1 (quantized int16 weights scaled by QC, int32 bias scaled by QA * QC)
+    alignas(32) std::array<int16_t, H2> l2_weights{};
+    int32_t l2_bias = 0;
 
     bool loaded = false;
 
@@ -47,9 +48,19 @@ struct NnueNetwork {
     bool save(const std::string& path) const;
     bool load(const std::string& path);
 
-    // Feature index helpers (perspective c: BLACK=normal, WHITE=180-deg rotated)
-    static int board_feature_index(Color perspective, Color piece_color, PieceType pt, Square sq);
-    static int hand_feature_index(Color perspective, Color hand_color, PieceType pt, int count_1based);
+    // King bucket index in [0..8] for perspective `persp` (3x3 board grid)
+    static int king_bucket(Color perspective, Square king_sq);
+
+    // Base feature index in [0..BASE_DIM-1] (bucket-independent)
+    static int base_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq);
+    static int base_hand_feature(Color perspective, Color hand_color, PieceType pt, int count_1based);
+
+    // Bucketed feature index in [0..INPUT_DIM-1]
+    static int bucketed_feature(int bucket, int base_feat) {
+        return bucket * BASE_DIM + base_feat;
+    }
+
+    static void extract_base_features(const Position& pos, Color perspective, std::vector<int>& out);
     static void extract_features(const Position& pos, Color perspective, std::vector<int>& out);
 };
 
@@ -67,12 +78,17 @@ public:
     bool load_weights(const std::string& path) override;
     bool is_loaded() const { return net_.loaded; }
 
+    // Exposed for unit testing exact AVX2/VNNI vs scalar parity
+    Score forward_scalar_debug(const Position& pos) const;
+
 private:
     struct Accumulator {
         alignas(32) std::array<int16_t, NnueNetwork::H1> v[COLOR_NB];
+        int bucket[COLOR_NB] = {0, 0};
         Key piece_key = 0;
     };
 
+    void refresh_perspective(const Position& pos, Color persp, Accumulator& acc) const;
     void refresh_accumulator(const Position& pos, Accumulator& acc) const;
     void add_feature(int16_t* acc, int feat_idx) const;
     void sub_feature(int16_t* acc, int feat_idx) const;

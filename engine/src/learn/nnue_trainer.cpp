@@ -20,7 +20,9 @@ namespace shogi {
 
 namespace {
 
-constexpr int IN_DIM = NnueNetwork::INPUT_DIM;
+constexpr int BASE_DIM = NnueNetwork::BASE_DIM;
+constexpr int NUM_BUCKETS = NnueNetwork::NUM_BUCKETS;
+constexpr int BUCKET_DIM = NnueNetwork::INPUT_DIM; // 9 * 2344 = 21096
 constexpr int H1 = NnueNetwork::H1;
 constexpr int H2 = NnueNetwork::H2;
 constexpr float SCALE = NnueNetwork::OUTPUT_SCALE;
@@ -36,46 +38,45 @@ inline float sigmoid(float x) {
 }
 
 struct Sample {
-    std::vector<uint16_t> feats_us;
-    std::vector<uint16_t> feats_them;
+    std::vector<uint16_t> base_us;
+    std::vector<uint16_t> base_them;
+    uint8_t bucket_us = 0;
+    uint8_t bucket_them = 0;
     float mat_cp = 0.0f;
     float score_cp = 0.0f;
     float result = 0.5f;
 };
 
+// Virtual Factorizer weights:
+// Effective embedding for (bucket b, base feature f) = w_global[f] + w_bucket[b * BASE_DIM + f].
+// Fused into a single table on export so inference pays zero extra lookups.
 struct FloatWeights {
-    std::vector<float> w1; // IN_DIM * H1
+    std::vector<float> w_global; // BASE_DIM * H1
+    std::vector<float> w_bucket; // BUCKET_DIM * H1
     std::array<float, H1> b1{};
     std::array<std::array<float, 2 * H1>, H2> w2{};
     std::array<float, H2> b2{};
     std::array<float, H2> w3{};
     float b3 = 0.0f;
 
-    FloatWeights() : w1(static_cast<size_t>(IN_DIM) * H1, 0.0f) {}
+    FloatWeights()
+        : w_global(static_cast<size_t>(BASE_DIM) * H1, 0.0f),
+          w_bucket(static_cast<size_t>(BUCKET_DIM) * H1, 0.0f) {}
 
     void zero() {
-        std::fill(w1.begin(), w1.end(), 0.0f);
+        std::fill(w_global.begin(), w_global.end(), 0.0f);
+        std::fill(w_bucket.begin(), w_bucket.end(), 0.0f);
         b1.fill(0.0f);
         for (auto& r : w2) r.fill(0.0f);
         b2.fill(0.0f);
         w3.fill(0.0f);
         b3 = 0.0f;
     }
-
-    void add_from(const FloatWeights& o) {
-        for (size_t i = 0; i < w1.size(); ++i) w1[i] += o.w1[i];
-        for (int i = 0; i < H1; ++i) b1[i] += o.b1[i];
-        for (int j = 0; j < H2; ++j) {
-            for (int k = 0; k < 2 * H1; ++k) w2[j][k] += o.w2[j][k];
-            b2[j] += o.b2[j];
-            w3[j] += o.w3[j];
-        }
-        b3 += o.b3;
-    }
 };
 
-void adamw_step_array(float* p, float* m, float* v, const float* g, size_t n,
-                      float inv_batch, float lr, float wd, float bc1, float bc2) {
+void adamw_step_range(float* p, float* m, float* v, const float* g, size_t n,
+                      float inv_batch, float lr, float wd, float bc1, float bc2,
+                      float clamp_abs = 0.0f) {
     constexpr float BETA1 = 0.9f;
     constexpr float BETA2 = 0.999f;
     constexpr float EPS = 1e-8f;
@@ -85,39 +86,87 @@ void adamw_step_array(float* p, float* m, float* v, const float* g, size_t n,
         v[i] = BETA2 * v[i] + (1.0f - BETA2) * gi * gi;
         const float mh = m[i] / bc1;
         const float vh = v[i] / bc2;
-        p[i] -= lr * (mh / (std::sqrt(vh) + EPS) + wd * p[i]);
+        float val = p[i] - lr * (mh / (std::sqrt(vh) + EPS) + wd * p[i]);
+        if (clamp_abs > 0.0f) {
+            val = std::clamp(val, -clamp_abs, clamp_abs);
+        }
+        p[i] = val;
     }
 }
 
-void adamw_update(FloatWeights& w, FloatWeights& m, FloatWeights& v, const FloatWeights& g,
-                  int batch_size, int step, float lr, float wd) {
+void reduce_and_adamw(FloatWeights& w, FloatWeights& m, FloatWeights& v,
+                      std::vector<FloatWeights>& tgrads,
+                      int batch_size, int step, float lr, float wd, int num_threads) {
     const float inv_b = 1.0f / static_cast<float>(batch_size);
     const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(step));
     const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(step));
 
-    adamw_step_array(w.w1.data(), m.w1.data(), v.w1.data(), g.w1.data(), w.w1.size(), inv_b, lr, wd, bc1, bc2);
-    adamw_step_array(w.b1.data(), m.b1.data(), v.b1.data(), g.b1.data(), H1, inv_b, lr, 0.0f, bc1, bc2);
-    for (int j = 0; j < H2; ++j) {
-        adamw_step_array(w.w2[j].data(), m.w2[j].data(), v.w2[j].data(), g.w2[j].data(), 2 * H1, inv_b, lr, wd, bc1, bc2);
+    // Parallel reduce + AdamW over w_bucket (largest tensor: 2.7M floats)
+    const size_t n_b = w.w_bucket.size();
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(num_threads));
+    for (int t = 0; t < num_threads; ++t) {
+        const size_t i0 = (n_b * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
+        const size_t i1 = (n_b * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
+        pool.emplace_back([&, i0, i1]() {
+            float* g0 = tgrads[0].w_bucket.data();
+            for (int k = 1; k < num_threads; ++k) {
+                const float* gk = tgrads[k].w_bucket.data();
+                for (size_t i = i0; i < i1; ++i) g0[i] += gk[i];
+            }
+            // Stronger regularization on bucket deltas encourages sharing via w_global
+            adamw_step_range(w.w_bucket.data() + i0, m.w_bucket.data() + i0,
+                             v.w_bucket.data() + i0, g0 + i0, i1 - i0,
+                             inv_b, lr, wd * 2.0f, bc1, bc2, 2.0f);
+        });
     }
-    adamw_step_array(w.b2.data(), m.b2.data(), v.b2.data(), g.b2.data(), H2, inv_b, lr, 0.0f, bc1, bc2);
-    adamw_step_array(w.w3.data(), m.w3.data(), v.w3.data(), g.w3.data(), H2, inv_b, lr, wd, bc1, bc2);
-    adamw_step_array(&w.b3, &m.b3, &v.b3, &g.b3, 1, inv_b, lr, 0.0f, bc1, bc2);
+    for (auto& th : pool) th.join();
+
+    // Reduce + AdamW over smaller tensors
+    for (int k = 1; k < num_threads; ++k) {
+        for (size_t i = 0; i < w.w_global.size(); ++i) tgrads[0].w_global[i] += tgrads[k].w_global[i];
+        for (int i = 0; i < H1; ++i) tgrads[0].b1[i] += tgrads[k].b1[i];
+        for (int j = 0; j < H2; ++j) {
+            for (int c = 0; c < 2 * H1; ++c) tgrads[0].w2[j][c] += tgrads[k].w2[j][c];
+            tgrads[0].b2[j] += tgrads[k].b2[j];
+            tgrads[0].w3[j] += tgrads[k].w3[j];
+        }
+        tgrads[0].b3 += tgrads[k].b3;
+    }
+
+    adamw_step_range(w.w_global.data(), m.w_global.data(), v.w_global.data(),
+                     tgrads[0].w_global.data(), w.w_global.size(), inv_b, lr, wd, bc1, bc2, 2.0f);
+    adamw_step_range(w.b1.data(), m.b1.data(), v.b1.data(),
+                     tgrads[0].b1.data(), H1, inv_b, lr, 0.0f, bc1, bc2, 2.0f);
+    // Clamp w2 to [-1.98, 1.98] so int8 quantization (QB=64 -> [-127, 127]) has zero clipping loss
+    for (int j = 0; j < H2; ++j) {
+        adamw_step_range(w.w2[j].data(), m.w2[j].data(), v.w2[j].data(),
+                         tgrads[0].w2[j].data(), 2 * H1, inv_b, lr, wd, bc1, bc2, 1.98f);
+    }
+    adamw_step_range(w.b2.data(), m.b2.data(), v.b2.data(),
+                     tgrads[0].b2.data(), H2, inv_b, lr, 0.0f, bc1, bc2);
+    adamw_step_range(w.w3.data(), m.w3.data(), v.w3.data(),
+                     tgrads[0].w3.data(), H2, inv_b, lr, wd, bc1, bc2, 8.0f);
+    adamw_step_range(&w.b3, &m.b3, &v.b3, &tgrads[0].b3, 1, inv_b, lr, 0.0f, bc1, bc2);
 }
 
-// Forward pass + optional gradient accumulation for a single sample
 float eval_sample(const Sample& s, const FloatWeights& w, float result_lambda,
                   FloatWeights* grad, float* out_mae_cp = nullptr) {
     std::array<float, H1> a_us = w.b1;
     std::array<float, H1> a_th = w.b1;
 
-    for (uint16_t f : s.feats_us) {
-        const float* row = w.w1.data() + static_cast<size_t>(f) * H1;
-        for (int i = 0; i < H1; ++i) a_us[i] += row[i];
+    const size_t off_us = static_cast<size_t>(s.bucket_us) * BASE_DIM;
+    const size_t off_th = static_cast<size_t>(s.bucket_them) * BASE_DIM;
+
+    for (uint16_t f : s.base_us) {
+        const float* rg = w.w_global.data() + static_cast<size_t>(f) * H1;
+        const float* rb = w.w_bucket.data() + (off_us + f) * H1;
+        for (int i = 0; i < H1; ++i) a_us[i] += rg[i] + rb[i];
     }
-    for (uint16_t f : s.feats_them) {
-        const float* row = w.w1.data() + static_cast<size_t>(f) * H1;
-        for (int i = 0; i < H1; ++i) a_th[i] += row[i];
+    for (uint16_t f : s.base_them) {
+        const float* rg = w.w_global.data() + static_cast<size_t>(f) * H1;
+        const float* rb = w.w_bucket.data() + (off_th + f) * H1;
+        for (int i = 0; i < H1; ++i) a_th[i] += rg[i] + rb[i];
     }
 
     std::array<float, 2 * H1> h1;
@@ -177,13 +226,21 @@ float eval_sample(const Sample& s, const FloatWeights& w, float result_lambda,
             if (a_th[i] > 0.0f && a_th[i] < 1.0f) d_ath[i] = d_h1[H1 + i];
             grad->b1[i] += d_aus[i] + d_ath[i];
         }
-        for (uint16_t f : s.feats_us) {
-            float* gw1 = grad->w1.data() + static_cast<size_t>(f) * H1;
-            for (int i = 0; i < H1; ++i) gw1[i] += d_aus[i];
+        for (uint16_t f : s.base_us) {
+            float* gg = grad->w_global.data() + static_cast<size_t>(f) * H1;
+            float* gb = grad->w_bucket.data() + (off_us + f) * H1;
+            for (int i = 0; i < H1; ++i) {
+                gg[i] += d_aus[i];
+                gb[i] += d_aus[i];
+            }
         }
-        for (uint16_t f : s.feats_them) {
-            float* gw1 = grad->w1.data() + static_cast<size_t>(f) * H1;
-            for (int i = 0; i < H1; ++i) gw1[i] += d_ath[i];
+        for (uint16_t f : s.base_them) {
+            float* gg = grad->w_global.data() + static_cast<size_t>(f) * H1;
+            float* gb = grad->w_bucket.data() + (off_th + f) * H1;
+            for (int i = 0; i < H1; ++i) {
+                gg[i] += d_ath[i];
+                gb[i] += d_ath[i];
+            }
         }
     }
 
@@ -194,6 +251,7 @@ bool load_dataset(const std::string& path, std::vector<Sample>& samples) {
     std::ifstream ifs(path);
     if (!ifs) return false;
 
+    static const MaterialEvaluator mat_eval;
     Position pos;
     StateInfo st;
     std::vector<int> tmp_feats;
@@ -213,19 +271,21 @@ bool load_dataset(const std::string& path, std::vector<Sample>& samples) {
         if (!pos.set_sfen(sfen, st)) continue;
 
         Sample s;
-        static const MaterialEvaluator mat_eval;
         s.mat_cp = static_cast<float>(mat_eval.evaluate(pos));
         s.score_cp = score_cp;
         s.result = result;
+
         const Color us = pos.side_to_move();
+        s.bucket_us = static_cast<uint8_t>(NnueNetwork::king_bucket(us, pos.king_square(us)));
+        s.bucket_them = static_cast<uint8_t>(NnueNetwork::king_bucket(~us, pos.king_square(~us)));
 
-        NnueNetwork::extract_features(pos, us, tmp_feats);
-        s.feats_us.reserve(tmp_feats.size());
-        for (int f : tmp_feats) s.feats_us.push_back(static_cast<uint16_t>(f));
+        NnueNetwork::extract_base_features(pos, us, tmp_feats);
+        s.base_us.reserve(tmp_feats.size());
+        for (int f : tmp_feats) s.base_us.push_back(static_cast<uint16_t>(f));
 
-        NnueNetwork::extract_features(pos, ~us, tmp_feats);
-        s.feats_them.reserve(tmp_feats.size());
-        for (int f : tmp_feats) s.feats_them.push_back(static_cast<uint16_t>(f));
+        NnueNetwork::extract_base_features(pos, ~us, tmp_feats);
+        s.base_them.reserve(tmp_feats.size());
+        for (int f : tmp_feats) s.base_them.push_back(static_cast<uint16_t>(f));
 
         samples.push_back(std::move(s));
     }
@@ -244,24 +304,26 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         return stats;
     }
 
-    std::mt19937_64 rng(cfg.seed);
-    std::shuffle(all_samples.begin(), all_samples.end(), rng);
-
+    // Split train/val before shuffling training order (reduces cross-game leakage from contiguous selfplay)
     const size_t val_n = std::max<size_t>(1, static_cast<size_t>(all_samples.size() * cfg.val_ratio));
     const size_t train_n = (all_samples.size() > val_n) ? (all_samples.size() - val_n) : all_samples.size();
     stats.train_samples = train_n;
     stats.val_samples = all_samples.size() - train_n;
 
-    // Initialize residual weights near zero so initial prediction starts cleanly at Material
+    std::mt19937_64 rng(cfg.seed);
+
+    // Initialize residual factorizer weights near zero
     FloatWeights w, adam_m, adam_v;
     {
-        std::normal_distribution<float> d1(0.0f, 0.04f);
-        for (float& x : w.w1) x = d1(rng);
+        std::normal_distribution<float> dg(0.0f, 0.04f);
+        for (float& x : w.w_global) x = dg(rng);
+        // Bucket delta starts at 0 so early epochs share knowledge cleanly via w_global
+        std::fill(w.w_bucket.begin(), w.w_bucket.end(), 0.0f);
         w.b1.fill(0.05f);
 
         std::normal_distribution<float> d2(0.0f, std::sqrt(1.0f / static_cast<float>(2 * H1)));
         for (auto& row : w.w2) {
-            for (float& x : row) x = d2(rng);
+            for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
         }
         w.b2.fill(0.05f);
 
@@ -270,14 +332,15 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         w.b3 = 0.0f;
     }
 
-    const int num_threads = std::max(1, cfg.threads);
+    // Cap gradient threads at 8 for optimal L3 cache bandwidth during reduction
+    const int num_threads = std::clamp(cfg.threads, 1, 8);
     std::vector<FloatWeights> thread_grads(static_cast<size_t>(num_threads));
     std::vector<size_t> order(train_n);
     std::iota(order.begin(), order.end(), 0);
 
-    std::cout << "[TrainNNUE] Loaded " << all_samples.size() << " samples (train=" << train_n
-              << ", val=" << stats.val_samples << ") | threads=" << num_threads
-              << " | epochs=" << cfg.epochs << '\n' << std::flush;
+    std::cout << "[TrainNNUE-v3] Loaded " << all_samples.size() << " samples (train=" << train_n
+              << ", val=" << stats.val_samples << ") | 9 King Buckets (Factorized) | threads="
+              << num_threads << " | epochs=" << cfg.epochs << '\n' << std::flush;
 
     int global_step = 0;
     const int batches_per_epoch = std::max(1, static_cast<int>((train_n + cfg.batch_size - 1) / cfg.batch_size));
@@ -309,18 +372,14 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
             }
             for (auto& th : pool) th.join();
 
-            for (int t = 1; t < num_threads; ++t) {
-                thread_grads[0].add_from(thread_grads[t]);
-            }
             for (double l : t_loss) train_loss_sum += l;
 
             ++global_step;
-            // Cosine learning rate schedule
             const float progress = static_cast<float>(global_step) / static_cast<float>(std::max(1, total_steps));
             const float cur_lr = cfg.lr * (0.05f + 0.95f * 0.5f * (1.0f + std::cos(3.14159265f * progress)));
 
-            adamw_update(w, adam_m, adam_v, thread_grads[0],
-                         static_cast<int>(b_len), global_step, cur_lr, cfg.weight_decay);
+            reduce_and_adamw(w, adam_m, adam_v, thread_grads,
+                             static_cast<int>(b_len), global_step, cur_lr, cfg.weight_decay, num_threads);
         }
 
         // Validation evaluation
@@ -340,38 +399,54 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                                      ? static_cast<float>(val_mae_sum / static_cast<double>(stats.val_samples))
                                      : 0.0f;
 
-        if (epoch == 1 || epoch == cfg.epochs || epoch % std::max(1, cfg.epochs / 5) == 0) {
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::cout << "[Epoch " << std::setw(2) << epoch << "/" << cfg.epochs << "] "
-                      << "train_loss=" << std::fixed << std::setprecision(5) << stats.final_train_loss
-                      << " | val_loss=" << stats.final_val_loss
-                      << " | val_mae=" << std::setprecision(1) << stats.final_val_mae_cp << " cp"
-                      << " | " << sec << "s\n"
-                      << std::flush;
-        }
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::cout << "[Epoch " << std::setw(2) << epoch << "/" << cfg.epochs << "] "
+                  << "train_loss=" << std::fixed << std::setprecision(5) << stats.final_train_loss
+                  << " | val_loss=" << stats.final_val_loss
+                  << " | val_mae=" << std::setprecision(1) << stats.final_val_mae_cp << " cp"
+                  << " | " << sec << "s\n"
+                  << std::flush;
     }
 
-    // Quantize Layer 1 to int16 (scale = QA) and export binary .nnue file
+    // Fuse Virtual Factorizer (w_global + w_bucket) and quantize to pure-integer SHOGINN3 format
     NnueNetwork net;
     const float qa = static_cast<float>(NnueNetwork::QA);
-    for (size_t i = 0; i < w.w1.size(); ++i) {
-        const int32_t q = static_cast<int32_t>(std::lround(w.w1[i] * qa));
-        net.ft_weights[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    const float qb = static_cast<float>(NnueNetwork::QB);
+    const float qc = static_cast<float>(NnueNetwork::QC);
+
+    for (int b = 0; b < NUM_BUCKETS; ++b) {
+        for (int f = 0; f < BASE_DIM; ++f) {
+            const size_t dst_row = static_cast<size_t>(b * BASE_DIM + f) * H1;
+            const size_t g_row = static_cast<size_t>(f) * H1;
+            for (int i = 0; i < H1; ++i) {
+                const float fused = w.w_global[g_row + i] + w.w_bucket[dst_row + i];
+                const int32_t q = static_cast<int32_t>(std::lround(fused * qa));
+                net.ft_weights[dst_row + i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+            }
+        }
     }
     for (int i = 0; i < H1; ++i) {
         const int32_t q = static_cast<int32_t>(std::lround(w.b1[i] * qa));
         net.ft_bias[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
     }
-    net.l1_weights = w.w2;
-    net.l1_bias = w.b2;
-    net.l2_weights = w.w3;
-    net.l2_bias = w.b3;
+    for (int j = 0; j < H2; ++j) {
+        for (int k = 0; k < 2 * H1; ++k) {
+            const int32_t q = static_cast<int32_t>(std::lround(w.w2[j][k] * qb));
+            net.l1_weights[j][k] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        }
+        net.l1_bias[j] = static_cast<int32_t>(std::lround(w.b2[j] * qa * qb));
+    }
+    for (int j = 0; j < H2; ++j) {
+        const int32_t q = static_cast<int32_t>(std::lround(w.w3[j] * qc));
+        net.l2_weights[j] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    }
+    net.l2_bias = static_cast<int32_t>(std::lround(w.b3 * qa * qc));
     net.loaded = true;
 
     if (!net.save(cfg.output_path)) {
         std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
     } else {
-        std::cout << "[TrainNNUE] Saved quantized NNUE weights to " << cfg.output_path << '\n';
+        std::cout << "[TrainNNUE-v3] Saved fused int8/int16 SHOGINN3 weights to " << cfg.output_path << '\n';
     }
 
     stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

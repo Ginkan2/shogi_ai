@@ -17,14 +17,14 @@
   - 平手 `perft(1..6)` 完全一致および独立ブルートフォース検証済み
 - **疎結合な評価部 (`eval/`):**
   - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
-  - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（Dual-Perspective Material-Residual NNUE `2344 -> 128x2 -> 32 -> 1`、AVX2 SIMD 差分アキュムレータ＋FMA 推論）**
+  - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（King-Bucketed Dual-Perspective Material-Residual NNUE `SHOGINN3`：`9玉バケット × 2,344 -> 128x2 -> 32 -> 1`、完全整数 `int16/int8` AVX2・AVX-VNNI `_mm256_dpbusd_epi32` 推論）**
 - **疎結合な探索部 (`search/`):**
   - `alphabeta`（反復深化・Aspiration Windows・4-way 64B 置換表・静止探索＋SEE・1手詰み判定 `mate1ply`・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
   - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
-  - `train-nnue`: マルチスレッド C++ AdamW + Cosine LR トレーナーによる量子化 `.nnue`（`SHOGINN1` 形式）書き出し
+  - `train-nnue`: 仮想ファクタライザ（`W_global + W_bucket`）付きマルチスレッド C++ AdamW トレーナーによる量子化融合 `.nnue`（`SHOGINN3` 形式）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力
   - `arbiter` サブコマンドにより、Python 対局基盤へ C++ コア直結の正確なルール判定を提供
@@ -112,22 +112,22 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 ### 自己対局データ生成 → NNUE 学習 → 自動対局評価
 
 ```bash
-# 1. 20スレッド C++ 自己対局で教師データ生成（4,000局 ≒ 約18.5万局面を約31秒で生成）
+# 1. 20スレッド C++ 自己対局で教師データ生成（10,000局 ≒ 約53.6万局面を約2.3分で生成）
 .venv/bin/python -m shogi_lab selfplay \
-  --games 4000 --threads 20 --nodes 5000 --evaluator pst \
-  --out experiments/selfplay_v1.tsv
+  --games 10000 --threads 20 --nodes 5000 --evaluator pst \
+  --out experiments/selfplay_10k.tsv
 
-# 2. 量子化 NNUE の学習と .nnue 書き出し（GPU 利用時は --backend torch）
+# 2. King-Bucketed 量子化 NNUE の学習と SHOGINN3 書き出し（GPU 利用時は --backend torch）
 .venv/bin/python -m shogi_lab train-nnue \
-  --backend cpp --data experiments/selfplay_v1.tsv \
-  --out data/weights/shogi_v1.nnue --epochs 4 --threads 16 --lr 0.0012 --wd 0.02 --lambda 0.0
+  --backend cpp --data experiments/selfplay_10k.tsv \
+  --out data/weights/shogi_v3_kb.nnue --epochs 2 --threads 8 --lr 0.001 --wd 0.05 --lambda 0.0
 
-# 3. 学習済み NNUE vs PST のペア開始局面 SPRT 対局
+# 3. 学習済み NNUE vs PST の同一実時間ペア開始局面 SPRT 対局
 .venv/bin/python -m shogi_lab match \
-  --name-a NNUE --opt-a Evaluator=nnue --opt-a EvalFile=data/weights/shogi_v1.nnue \
+  --name-a NNUE_v3_KB --opt-a Evaluator=nnue --opt-a EvalFile=data/weights/shogi_v3_kb.nnue \
   --name-b PST --opt-b Evaluator=pst \
   --openings data/openings/basic_openings.sfen \
-  --games 24 --nodes 10000 --concurrency 12 --sprt
+  --games 48 --movetime 100 --concurrency 12 --sprt
 ```
 
 ### ベンチマーク（NPS・深さ・戦術正答率）
@@ -146,12 +146,12 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（シングルスレッド / 250ms）:**
   - `AlphaBeta`（探索強化パック適用）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta` + `AVX2 差分 NNUE (2344->128x2->32->1)`: **約 1.10〜1.32M NPS** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta` + **`int8` AVX-VNNI King-Bucket NNUE (`SHOGINN3`)**: **約 2.68M NPS（最大 3.87M NPS、旧 float32 比 +143.5%）** / 平均到達深さ **8.70（+3.60 手・初期局面 depth 13）**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
 - **強さ検証（12戦型ペア開始局面・12並列）:**
   - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
   - `探索強化パック (SEE + 1手詰み + RFP/Futility/LMP)` ON vs OFF（100ms/手・48局）: **+34 -12 =2（72.9%、+172.0 ± 114.0 Elo）**
-  - `NNUE（4,000局自己対局・蒸留学習）` vs `PST`（同一 10,000 ノード/手）: **+14 -10 =0（58.3%、+58.5 Elo）**
+  - **`NNUE_v3_KB (SHOGINN3, 10,000局自己対局学習)` vs `PST`（同一実時間 100ms/手・48局）: +29 -19 =0（60.4%、+73.5 Elo）**
 
 ---
 

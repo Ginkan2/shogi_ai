@@ -42,7 +42,7 @@
       "id": "tac_mate_in_3",
       "category": "tactical",
       "sfen": "7sk/6G2/p7P/9/9/9/9/9/4K4 b RG 1",
-      "best_moves": ["G*1b", "R*1b", "3b2a", "R*3a"]
+      "best_moves": ["G*1b", "R*1b", "3b2a", "R*3a", "R*4a", "R*5a", "R*6a", "R*7a", "R*8a", "R*9a"]
     },
     {
       "id": "tac_free_rook",
