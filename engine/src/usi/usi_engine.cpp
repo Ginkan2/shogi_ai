@@ -83,7 +83,7 @@ void UsiEngine::ensure_components() {
 
 void UsiEngine::handle_usi(std::ostream& out) {
     std::ostringstream oss;
-    oss << "id name shogi_ai 0.3.0\n";
+    oss << "id name shogi_ai 0.4.0\n";
     oss << "id author shogi_ai\n";
 
     oss << "option name Searcher type combo default " << searcher_name_;

@@ -1,0 +1,381 @@
+#include "shogi/learn/trainer.hpp"
+#include "shogi/core/position.hpp"
+#include "shogi/eval/material.hpp"
+#include "shogi/eval/nnue.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+namespace shogi {
+
+namespace {
+
+constexpr int IN_DIM = NnueNetwork::INPUT_DIM;
+constexpr int H1 = NnueNetwork::H1;
+constexpr int H2 = NnueNetwork::H2;
+constexpr float SCALE = NnueNetwork::OUTPUT_SCALE;
+constexpr float SIGMOID_K = 600.0f;
+
+inline float sigmoid(float x) {
+    if (x >= 0.0f) {
+        const float z = std::exp(-x);
+        return 1.0f / (1.0f + z);
+    }
+    const float z = std::exp(x);
+    return z / (1.0f + z);
+}
+
+struct Sample {
+    std::vector<uint16_t> feats_us;
+    std::vector<uint16_t> feats_them;
+    float mat_cp = 0.0f;
+    float score_cp = 0.0f;
+    float result = 0.5f;
+};
+
+struct FloatWeights {
+    std::vector<float> w1; // IN_DIM * H1
+    std::array<float, H1> b1{};
+    std::array<std::array<float, 2 * H1>, H2> w2{};
+    std::array<float, H2> b2{};
+    std::array<float, H2> w3{};
+    float b3 = 0.0f;
+
+    FloatWeights() : w1(static_cast<size_t>(IN_DIM) * H1, 0.0f) {}
+
+    void zero() {
+        std::fill(w1.begin(), w1.end(), 0.0f);
+        b1.fill(0.0f);
+        for (auto& r : w2) r.fill(0.0f);
+        b2.fill(0.0f);
+        w3.fill(0.0f);
+        b3 = 0.0f;
+    }
+
+    void add_from(const FloatWeights& o) {
+        for (size_t i = 0; i < w1.size(); ++i) w1[i] += o.w1[i];
+        for (int i = 0; i < H1; ++i) b1[i] += o.b1[i];
+        for (int j = 0; j < H2; ++j) {
+            for (int k = 0; k < 2 * H1; ++k) w2[j][k] += o.w2[j][k];
+            b2[j] += o.b2[j];
+            w3[j] += o.w3[j];
+        }
+        b3 += o.b3;
+    }
+};
+
+void adamw_step_array(float* p, float* m, float* v, const float* g, size_t n,
+                      float inv_batch, float lr, float wd, float bc1, float bc2) {
+    constexpr float BETA1 = 0.9f;
+    constexpr float BETA2 = 0.999f;
+    constexpr float EPS = 1e-8f;
+    for (size_t i = 0; i < n; ++i) {
+        const float gi = g[i] * inv_batch;
+        m[i] = BETA1 * m[i] + (1.0f - BETA1) * gi;
+        v[i] = BETA2 * v[i] + (1.0f - BETA2) * gi * gi;
+        const float mh = m[i] / bc1;
+        const float vh = v[i] / bc2;
+        p[i] -= lr * (mh / (std::sqrt(vh) + EPS) + wd * p[i]);
+    }
+}
+
+void adamw_update(FloatWeights& w, FloatWeights& m, FloatWeights& v, const FloatWeights& g,
+                  int batch_size, int step, float lr, float wd) {
+    const float inv_b = 1.0f / static_cast<float>(batch_size);
+    const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(step));
+    const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(step));
+
+    adamw_step_array(w.w1.data(), m.w1.data(), v.w1.data(), g.w1.data(), w.w1.size(), inv_b, lr, wd, bc1, bc2);
+    adamw_step_array(w.b1.data(), m.b1.data(), v.b1.data(), g.b1.data(), H1, inv_b, lr, 0.0f, bc1, bc2);
+    for (int j = 0; j < H2; ++j) {
+        adamw_step_array(w.w2[j].data(), m.w2[j].data(), v.w2[j].data(), g.w2[j].data(), 2 * H1, inv_b, lr, wd, bc1, bc2);
+    }
+    adamw_step_array(w.b2.data(), m.b2.data(), v.b2.data(), g.b2.data(), H2, inv_b, lr, 0.0f, bc1, bc2);
+    adamw_step_array(w.w3.data(), m.w3.data(), v.w3.data(), g.w3.data(), H2, inv_b, lr, wd, bc1, bc2);
+    adamw_step_array(&w.b3, &m.b3, &v.b3, &g.b3, 1, inv_b, lr, 0.0f, bc1, bc2);
+}
+
+// Forward pass + optional gradient accumulation for a single sample
+float eval_sample(const Sample& s, const FloatWeights& w, float result_lambda,
+                  FloatWeights* grad, float* out_mae_cp = nullptr) {
+    std::array<float, H1> a_us = w.b1;
+    std::array<float, H1> a_th = w.b1;
+
+    for (uint16_t f : s.feats_us) {
+        const float* row = w.w1.data() + static_cast<size_t>(f) * H1;
+        for (int i = 0; i < H1; ++i) a_us[i] += row[i];
+    }
+    for (uint16_t f : s.feats_them) {
+        const float* row = w.w1.data() + static_cast<size_t>(f) * H1;
+        for (int i = 0; i < H1; ++i) a_th[i] += row[i];
+    }
+
+    std::array<float, 2 * H1> h1;
+    for (int i = 0; i < H1; ++i) {
+        h1[i] = std::clamp(a_us[i], 0.0f, 1.0f);
+        h1[H1 + i] = std::clamp(a_th[i], 0.0f, 1.0f);
+    }
+
+    std::array<float, H2> z2;
+    std::array<float, H2> h2;
+    float out = w.b3;
+    for (int j = 0; j < H2; ++j) {
+        float sum = w.b2[j];
+        const float* row = w.w2[j].data();
+        for (int k = 0; k < 2 * H1; ++k) {
+            sum += row[k] * h1[k];
+        }
+        z2[j] = sum;
+        h2[j] = std::clamp(sum, 0.0f, 1.0f);
+        out += w.w3[j] * h2[j];
+    }
+
+    const float pred_cp = s.mat_cp + out * SCALE;
+    const float pred_prob = sigmoid(pred_cp / SIGMOID_K);
+    const float score_prob = sigmoid(s.score_cp / SIGMOID_K);
+    const float target_prob = (1.0f - result_lambda) * score_prob + result_lambda * s.result;
+    const float diff = pred_prob - target_prob;
+    const float loss = diff * diff;
+
+    if (out_mae_cp != nullptr) {
+        *out_mae_cp = std::abs(pred_cp - s.score_cp);
+    }
+
+    if (grad != nullptr) {
+        const float d_out = 2.0f * diff * pred_prob * (1.0f - pred_prob) * (SCALE / SIGMOID_K);
+        grad->b3 += d_out;
+
+        std::array<float, 2 * H1> d_h1{};
+        for (int j = 0; j < H2; ++j) {
+            grad->w3[j] += d_out * h2[j];
+            if (z2[j] > 0.0f && z2[j] < 1.0f) {
+                const float dz = d_out * w.w3[j];
+                grad->b2[j] += dz;
+                float* gw2 = grad->w2[j].data();
+                const float* w2row = w.w2[j].data();
+                for (int k = 0; k < 2 * H1; ++k) {
+                    gw2[k] += dz * h1[k];
+                    d_h1[k] += dz * w2row[k];
+                }
+            }
+        }
+
+        std::array<float, H1> d_aus{};
+        std::array<float, H1> d_ath{};
+        for (int i = 0; i < H1; ++i) {
+            if (a_us[i] > 0.0f && a_us[i] < 1.0f) d_aus[i] = d_h1[i];
+            if (a_th[i] > 0.0f && a_th[i] < 1.0f) d_ath[i] = d_h1[H1 + i];
+            grad->b1[i] += d_aus[i] + d_ath[i];
+        }
+        for (uint16_t f : s.feats_us) {
+            float* gw1 = grad->w1.data() + static_cast<size_t>(f) * H1;
+            for (int i = 0; i < H1; ++i) gw1[i] += d_aus[i];
+        }
+        for (uint16_t f : s.feats_them) {
+            float* gw1 = grad->w1.data() + static_cast<size_t>(f) * H1;
+            for (int i = 0; i < H1; ++i) gw1[i] += d_ath[i];
+        }
+    }
+
+    return loss;
+}
+
+bool load_dataset(const std::string& path, std::vector<Sample>& samples) {
+    std::ifstream ifs(path);
+    if (!ifs) return false;
+
+    Position pos;
+    StateInfo st;
+    std::vector<int> tmp_feats;
+    std::string line;
+
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+
+        const std::string sfen = line.substr(0, t1);
+        const float score_cp = std::stof(line.substr(t1 + 1, t2 - t1 - 1));
+        const float result = std::stof(line.substr(t2 + 1));
+
+        if (!pos.set_sfen(sfen, st)) continue;
+
+        Sample s;
+        static const MaterialEvaluator mat_eval;
+        s.mat_cp = static_cast<float>(mat_eval.evaluate(pos));
+        s.score_cp = score_cp;
+        s.result = result;
+        const Color us = pos.side_to_move();
+
+        NnueNetwork::extract_features(pos, us, tmp_feats);
+        s.feats_us.reserve(tmp_feats.size());
+        for (int f : tmp_feats) s.feats_us.push_back(static_cast<uint16_t>(f));
+
+        NnueNetwork::extract_features(pos, ~us, tmp_feats);
+        s.feats_them.reserve(tmp_feats.size());
+        for (int f : tmp_feats) s.feats_them.push_back(static_cast<uint16_t>(f));
+
+        samples.push_back(std::move(s));
+    }
+    return !samples.empty();
+}
+
+} // namespace
+
+TrainStats run_nnue_training(const TrainConfig& cfg) {
+    const auto t0 = std::chrono::steady_clock::now();
+    TrainStats stats;
+
+    std::vector<Sample> all_samples;
+    if (!load_dataset(cfg.data_path, all_samples)) {
+        std::cerr << "Error: failed to load training samples from " << cfg.data_path << '\n';
+        return stats;
+    }
+
+    std::mt19937_64 rng(cfg.seed);
+    std::shuffle(all_samples.begin(), all_samples.end(), rng);
+
+    const size_t val_n = std::max<size_t>(1, static_cast<size_t>(all_samples.size() * cfg.val_ratio));
+    const size_t train_n = (all_samples.size() > val_n) ? (all_samples.size() - val_n) : all_samples.size();
+    stats.train_samples = train_n;
+    stats.val_samples = all_samples.size() - train_n;
+
+    // Initialize residual weights near zero so initial prediction starts cleanly at Material
+    FloatWeights w, adam_m, adam_v;
+    {
+        std::normal_distribution<float> d1(0.0f, 0.04f);
+        for (float& x : w.w1) x = d1(rng);
+        w.b1.fill(0.05f);
+
+        std::normal_distribution<float> d2(0.0f, std::sqrt(1.0f / static_cast<float>(2 * H1)));
+        for (auto& row : w.w2) {
+            for (float& x : row) x = d2(rng);
+        }
+        w.b2.fill(0.05f);
+
+        std::normal_distribution<float> d3(0.0f, 0.05f);
+        for (float& x : w.w3) x = d3(rng);
+        w.b3 = 0.0f;
+    }
+
+    const int num_threads = std::max(1, cfg.threads);
+    std::vector<FloatWeights> thread_grads(static_cast<size_t>(num_threads));
+    std::vector<size_t> order(train_n);
+    std::iota(order.begin(), order.end(), 0);
+
+    std::cout << "[TrainNNUE] Loaded " << all_samples.size() << " samples (train=" << train_n
+              << ", val=" << stats.val_samples << ") | threads=" << num_threads
+              << " | epochs=" << cfg.epochs << '\n' << std::flush;
+
+    int global_step = 0;
+    const int batches_per_epoch = std::max(1, static_cast<int>((train_n + cfg.batch_size - 1) / cfg.batch_size));
+    const int total_steps = cfg.epochs * batches_per_epoch;
+
+    for (int epoch = 1; epoch <= cfg.epochs; ++epoch) {
+        std::shuffle(order.begin(), order.end(), rng);
+        double train_loss_sum = 0.0;
+
+        for (size_t b_start = 0; b_start < train_n; b_start += static_cast<size_t>(cfg.batch_size)) {
+            const size_t b_end = std::min(train_n, b_start + static_cast<size_t>(cfg.batch_size));
+            const size_t b_len = b_end - b_start;
+
+            std::vector<double> t_loss(static_cast<size_t>(num_threads), 0.0);
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(num_threads));
+
+            for (int t = 0; t < num_threads; ++t) {
+                const size_t s0 = b_start + (b_len * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
+                const size_t s1 = b_start + (b_len * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
+                pool.emplace_back([&, t, s0, s1]() {
+                    thread_grads[t].zero();
+                    double lsum = 0.0;
+                    for (size_t i = s0; i < s1; ++i) {
+                        lsum += eval_sample(all_samples[order[i]], w, cfg.result_lambda, &thread_grads[t]);
+                    }
+                    t_loss[t] = lsum;
+                });
+            }
+            for (auto& th : pool) th.join();
+
+            for (int t = 1; t < num_threads; ++t) {
+                thread_grads[0].add_from(thread_grads[t]);
+            }
+            for (double l : t_loss) train_loss_sum += l;
+
+            ++global_step;
+            // Cosine learning rate schedule
+            const float progress = static_cast<float>(global_step) / static_cast<float>(std::max(1, total_steps));
+            const float cur_lr = cfg.lr * (0.05f + 0.95f * 0.5f * (1.0f + std::cos(3.14159265f * progress)));
+
+            adamw_update(w, adam_m, adam_v, thread_grads[0],
+                         static_cast<int>(b_len), global_step, cur_lr, cfg.weight_decay);
+        }
+
+        // Validation evaluation
+        double val_loss_sum = 0.0;
+        double val_mae_sum = 0.0;
+        for (size_t i = train_n; i < all_samples.size(); ++i) {
+            float mae = 0.0f;
+            val_loss_sum += eval_sample(all_samples[i], w, cfg.result_lambda, nullptr, &mae);
+            val_mae_sum += mae;
+        }
+
+        stats.final_train_loss = static_cast<float>(train_loss_sum / static_cast<double>(train_n));
+        stats.final_val_loss = (stats.val_samples > 0)
+                                   ? static_cast<float>(val_loss_sum / static_cast<double>(stats.val_samples))
+                                   : stats.final_train_loss;
+        stats.final_val_mae_cp = (stats.val_samples > 0)
+                                     ? static_cast<float>(val_mae_sum / static_cast<double>(stats.val_samples))
+                                     : 0.0f;
+
+        if (epoch == 1 || epoch == cfg.epochs || epoch % std::max(1, cfg.epochs / 5) == 0) {
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "[Epoch " << std::setw(2) << epoch << "/" << cfg.epochs << "] "
+                      << "train_loss=" << std::fixed << std::setprecision(5) << stats.final_train_loss
+                      << " | val_loss=" << stats.final_val_loss
+                      << " | val_mae=" << std::setprecision(1) << stats.final_val_mae_cp << " cp"
+                      << " | " << sec << "s\n"
+                      << std::flush;
+        }
+    }
+
+    // Quantize Layer 1 to int16 (scale = QA) and export binary .nnue file
+    NnueNetwork net;
+    const float qa = static_cast<float>(NnueNetwork::QA);
+    for (size_t i = 0; i < w.w1.size(); ++i) {
+        const int32_t q = static_cast<int32_t>(std::lround(w.w1[i] * qa));
+        net.ft_weights[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    }
+    for (int i = 0; i < H1; ++i) {
+        const int32_t q = static_cast<int32_t>(std::lround(w.b1[i] * qa));
+        net.ft_bias[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    }
+    net.l1_weights = w.w2;
+    net.l1_bias = w.b2;
+    net.l2_weights = w.w3;
+    net.l2_bias = w.b3;
+    net.loaded = true;
+
+    if (!net.save(cfg.output_path)) {
+        std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
+    } else {
+        std::cout << "[TrainNNUE] Saved quantized NNUE weights to " << cfg.output_path << '\n';
+    }
+
+    stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return stats;
+}
+
+} // namespace shogi

@@ -2,7 +2,7 @@
 
 **将棋AIの研究と対戦**を目的とした、**C++20 エンジン本体 ＋ Python 実験・対局基盤** のハイブリッド構成プロジェクトです。
 
-- **研究:** 探索アルゴリズム・評価関数・各種枝刈り手法を USI オプションで差し替え、並列自動対局（SPRT / Elo）・ベンチマーク（NPS / 到達深さ / 戦術正答率）で定量検証できます。
+- **研究:** 探索アルゴリズム（Alpha-Beta / MCTS / Random）・評価関数（Material / O(1) 差分 PSQT / AVX2 差分 NNUE）・各種枝刈りを USI オプションで差し替え、並列自動対局（SPRT / Elo）・ベンチマーク（NPS / 到達深さ / 戦術正答率）・自己対局学習パイプラインで定量検証できます。
 - **対戦:** 標準 **USI プロトコル** に対応しており、ShogiHome・ShogiGUI・将棋所などの外部 GUI で人間と対局できるほか、ターミナル上の CUI 対局や他エンジンとの自動連続対局が可能です。
 
 ---
@@ -15,18 +15,25 @@
   - `StateInfo` スタックによるアロケーションゼロの `do_move` / `undo_move`、Zobrist Hash、SFEN 入出力
   - 二歩・打ち歩詰め（ピン考慮）・両王手・ピン・王手放置・行き所のない駒・千日手＆連続王手の千日手を厳密処理
   - 平手 `perft(1..6)` 完全一致および独立ブルートフォース検証済み
-- **疎結合な探索部・評価部 (`search/`, `eval/`):**
-  - `IEvaluator`: `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）。将来の NNUE 向けに `on_do_move` / `on_undo_move` フックを装備
-  - `ISearcher`: `random`、`alphabeta`（反復深化・Aspiration Windows・置換表・静止探索・PVS・Null Move Pruning・LMR・Killer・History）
-  - 各手法は USI `setoption` で個別に ON/OFF でき、1バイナリでアブレーション比較が可能
+- **疎結合な評価部 (`eval/`):**
+  - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
+  - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（Dual-Perspective Material-Residual NNUE `2344 -> 128x2 -> 32 -> 1`、AVX2 SIMD 差分アキュムレータ＋FMA 推論）**
+- **疎結合な探索部 (`search/`):**
+  - `alphabeta`（反復深化・Aspiration Windows・置換表・静止探索・PVS・Null Move Pruning・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
+  - `mcts`（PUCT Monte Carlo Tree Search — 任意の `IEvaluator` を Value 関数として利用可能）
+  - `random`（ベースライン＆プロトコル検証用）
+- **自己対局データ生成 & NNUE 学習 (`learn/`):**
+  - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
+  - `train-nnue`: マルチスレッド C++ AdamW + Cosine LR トレーナーによる量子化 `.nnue`（`SHOGINN1` 形式）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力
   - `arbiter` サブコマンドにより、Python 対局基盤へ C++ コア直結の正確なルール判定を提供
 
 ### Python 研究・対局基盤 (`tools/shogi_lab/`)
-- **プロジェクト専用 `.venv` で完結**（標準ライブラリのみで動作、外部環境を汚染しません）
+- **プロジェクト専用 `.venv` で完結**（標準ライブラリのみで全基本機能が動作、PyTorch は任意追加で GPU 学習に対応）
 - **並列自動対局 (`match`):** 先後入替ペア開始局面集、Elo / 95% 信頼区間、**GSPRT 早期終了**、Git コミットハッシュ付きログ（JSON / SFEN / UTF-8 KIF）の自動保存
 - **ベンチマーク (`bench`):** 序盤・中盤・終盤・詰み/戦術局面での NPS・平均深さ・seldepth・正答率計測および過去結果との差分比較
+- **自己対局・NNUE 学習 (`selfplay` / `train-nnue`):** C++ 高速 CPU バックエンド（`--backend cpp`）と PyTorch GPU バックエンド（`--backend torch`）を統一インターフェースで切替可能
 - **CUI 対局 (`play`):** ターミナル上で手軽に AI と対局可能
 
 ---
@@ -40,17 +47,18 @@ shogi_ai/
 ├── engine/
 │   ├── include/shogi/
 │   │   ├── core/               # types, bitboard, zobrist, position, movegen
-│   │   ├── eval/               # evaluator (IF), material, pst
-│   │   ├── search/             # searcher (IF), tt, random_searcher, alphabeta_searcher
+│   │   ├── eval/               # evaluator (IF), material, pst, nnue
+│   │   ├── search/             # searcher (IF), tt, random, alphabeta, mcts
+│   │   ├── learn/              # trainer (selfplay / NNUE training)
 │   │   └── usi/                # usi_engine
 │   ├── src/                    # 各モジュール実装・main.cpp
-│   └── tests/                  # GoogleTest 単体テスト (perft / ルール / 探索 / USI)
-├── tools/shogi_lab/            # Python USI クライアント・自動対局・統計・ベンチマーク・KIF/CSA・CUI
+│   └── tests/                  # GoogleTest 単体テスト (29テスト全合格)
+├── tools/shogi_lab/            # Python USI / 自動対局 / SPRT / ベンチ / KIF / CUI / PyTorch NNUE
 ├── data/
-│   ├── openings/               # 検証済みバランス開始局面集 (basic_openings.sfen)
+│   ├── openings/               # 検証済み12戦型バランス開始局面集 (basic_openings.sfen)
 │   ├── suites/                 # ベンチマーク・戦術テスト集 (bench_positions.json)
-│   └── weights/                # 学習済み重み配置先（git 管理外）
-└── experiments/                # 自動対局ログ・棋譜・ベンチマーク結果（git 管理外）
+│   └── weights/                # 学習済み .nnue 重み配置先（git 管理外）
+└── experiments/                # 自動対局ログ・棋譜・自己対局データ・ベンチ結果（git 管理外）
 ```
 
 ---
@@ -60,7 +68,7 @@ shogi_ai/
 ### 必要環境
 - C++20 対応コンパイラ（`g++` / `clang++`）および `CMake >= 3.20`
 - GoogleTest（テストビルド時：`libgtest-dev`）
-- Python 3.11+
+- Python 3.11+（GPU 学習を使う場合のみ `.venv/bin/pip install torch`）
 
 ### 1. C++ エンジンのビルドと単体テスト
 
@@ -89,8 +97,9 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 主な USI オプション：
 | オプション名 | 型 | デフォルト | 説明 |
 | :--- | :--- | :--- | :--- |
-| `Searcher` | combo | `alphabeta` | 探索器 (`alphabeta` / `random`) |
-| `Evaluator` | combo | `pst` | 評価関数 (`pst` / `material`) |
+| `Searcher` | combo | `alphabeta` | 探索器 (`alphabeta` / `mcts` / `random`) |
+| `Evaluator` | combo | `pst` | 評価関数 (`pst` / `material` / `nnue`) |
+| `EvalFile` | string | `<empty>` | `Evaluator=nnue` 時に読み込む `.nnue` ファイルパス |
 | `Hash` | spin | `64` | 置換表サイズ (MB, 1–4096) |
 | `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` | check | `true` | 各探索手法の個別 ON/OFF（アブレーション実験用） |
 
@@ -100,34 +109,32 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 .venv/bin/python -m shogi_lab play --side b --movetime 1000
 ```
 
-### AI 同士の並列自動対局（ペア開始局面・SPRT・KIF 出力付き）
+### 自己対局データ生成 → NNUE 学習 → 自動対局評価
 
 ```bash
-.venv/bin/python -m shogi_lab match \
-  --name-a Full --opt-a UseLMR=true \
-  --name-b NoLMR --opt-b UseLMR=false \
-  --openings data/openings/basic_openings.sfen \
-  --games 40 --movetime 100 --concurrency 12 --sprt
-```
+# 1. 20スレッド C++ 自己対局で教師データ生成（4,000局 ≒ 約18.5万局面を約31秒で生成）
+.venv/bin/python -m shogi_lab selfplay \
+  --games 4000 --threads 20 --nodes 5000 --evaluator pst \
+  --out experiments/selfplay_v1.tsv
 
-対局結果（`summary.json`、`games.jsonl`、`games.sfen`、`kif/*.kif`）は `experiments/` 以下に自動保存されます。
+# 2. 量子化 NNUE の学習と .nnue 書き出し（GPU 利用時は --backend torch）
+.venv/bin/python -m shogi_lab train-nnue \
+  --backend cpp --data experiments/selfplay_v1.tsv \
+  --out data/weights/shogi_v1.nnue --epochs 4 --threads 16 --lr 0.0012 --wd 0.02 --lambda 0.0
+
+# 3. 学習済み NNUE vs PST のペア開始局面 SPRT 対局
+.venv/bin/python -m shogi_lab match \
+  --name-a NNUE --opt-a Evaluator=nnue --opt-a EvalFile=data/weights/shogi_v1.nnue \
+  --name-b PST --opt-b Evaluator=pst \
+  --openings data/openings/basic_openings.sfen \
+  --games 24 --nodes 10000 --concurrency 12 --sprt
+```
 
 ### ベンチマーク（NPS・深さ・戦術正答率）
 
 ```bash
-# 計測と保存
 .venv/bin/python -m shogi_lab bench --movetime 250 --out experiments/bench_base.json
-
-# 改良後の差分比較
-.venv/bin/python -m shogi_lab bench --movetime 250 --compare experiments/bench_base.json
-```
-
-### `perft` / 局面表示 CLI
-
-```bash
-./build/shogi_engine perft 5
-./build/shogi_engine divide 3
-./build/shogi_engine show
+.venv/bin/python -m shogi_lab bench --movetime 250 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v1.nnue --compare experiments/bench_base.json
 ```
 
 ---
@@ -137,10 +144,12 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 - **合法手生成 (`perft` / シングルスレッド):**
   - `perft(5)` = `19,861,490` nodes（約 0.13秒 / **約 1.57 億 NPS**）
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
-- **探索ベンチマーク（`AlphaBeta` + `O(1) 差分 PST` / 250ms・シングルスレッド）:**
-  - 総合 **約 7.25M NPS** / 平均到達深さ **8.20**（seldepth **17.90**） / 戦術・詰み **4/4 (100%)**
-- **強さ検証（12戦型ペア開始局面・80ms/手・12並列）:**
-  - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
+- **探索ベンチマーク（シングルスレッド / 250ms）:**
+  - `AlphaBeta` + `O(1) 差分 PST`: **約 7.25M NPS** / 平均到達深さ **8.20**（sel **17.90**） / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta` + `AVX2 差分 NNUE (2344->128x2->32->1)`: **約 1.10M NPS** / 戦術・詰み **4/4 (100%)**
+- **強さ検証（12戦型ペア開始局面・12並列）:**
+  - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
+  - `NNUE（4,000局自己対局・蒸留学習）` vs `PST`（同一 10,000 ノード/手）: **+14 -10 =0（58.3%、+58.5 Elo）**
 
 ---
 
@@ -149,4 +158,4 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 - [x] **Phase 1:** コア盤面・128-bit Bitboard・合法手生成・ルール検証・`perft`
 - [x] **Phase 2:** USI プロトコル・探索/評価 IF 分離・基本 AlphaBeta/Random・自動対局 & CUI 対局
 - [x] **Phase 3:** 置換表・静止探索・PVS・Null Move・LMR・O(1) 差分 PST・SPRT・ベンチマーク・KIF/CSA 出力
-- [ ] **Phase 4:** 自己対局データ生成・NNUE 学習＆SIMD 差分推論・高度探索（MCTS 等）への拡張
+- [x] **Phase 4:** 自己対局データ生成・AVX2 差分 NNUE 評価関数・C++/PyTorch トレーナー・MCTS (PUCT) 探索器

@@ -4,12 +4,15 @@
 #include "shogi/core/position.hpp"
 #include "shogi/eval/evaluator.hpp"
 #include "shogi/eval/material.hpp"
+#include "shogi/eval/nnue.hpp"
 #include "shogi/eval/pst.hpp"
 #include "shogi/search/searcher.hpp"
 #include "shogi/search/tt.hpp"
 #include "shogi/usi/usi_engine.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <random>
 #include <set>
 #include <sstream>
 #include <string>
@@ -305,5 +308,71 @@ TEST(SearcherTest, TranspositionTableReducesNodesAtFixedDepth) {
     SearchResult r_nott = s_nott->search(pos, *eval, limits, cfg_nott, stop, nullptr);
 
     EXPECT_LT(r_tt.nodes, r_nott.nodes);
+}
+
+TEST(NnueTest, SaveLoadAndIncrementalAccumulatorMatchesFullRefresh) {
+    // Build a deterministic non-zero random NNUE network and save/load it
+    NnueNetwork net;
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> w_dist(-200, 200);
+    std::uniform_real_distribution<float> f_dist(-0.3f, 0.3f);
+
+    for (auto& x : net.ft_weights) x = static_cast<int16_t>(w_dist(rng));
+    for (auto& x : net.ft_bias) x = static_cast<int16_t>(w_dist(rng));
+    for (auto& row : net.l1_weights) {
+        for (auto& x : row) x = f_dist(rng);
+    }
+    for (auto& x : net.l1_bias) x = f_dist(rng);
+    for (auto& x : net.l2_weights) x = f_dist(rng);
+    net.l2_bias = 0.05f;
+    net.loaded = true;
+
+    const std::string tmp_path = "/tmp/shogi_ai_test_weights.nnue";
+    ASSERT_TRUE(net.save(tmp_path));
+
+    NnueEvaluator inc_eval;
+    NnueEvaluator full_eval;
+    ASSERT_TRUE(inc_eval.load_weights(tmp_path));
+    ASSERT_TRUE(full_eval.load_weights(tmp_path));
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_sfen("l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1", st));
+
+    inc_eval.on_set_position(pos);
+    EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
+
+    // Verify O(1) incremental AVX2 accumulator matches full recomputation on every legal move
+    MoveList moves;
+    generate_legal(pos, moves);
+    StateInfo st1;
+    for (Move m : moves) {
+        pos.do_move(m, st1);
+        inc_eval.on_do_move(pos, m);
+        EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos)) << "NNUE incremental mismatch after " << m.to_usi();
+        inc_eval.on_undo_move(pos, m);
+        pos.undo_move(m);
+    }
+    EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
+    std::remove(tmp_path.c_str());
+}
+
+TEST(SearcherTest, MctsFindsLegalMoveAndMateIn1) {
+    auto searcher = create_searcher("mcts");
+    auto eval = create_evaluator("pst");
+    ASSERT_NE(searcher, nullptr);
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_sfen("3lkl3/3l1l3/4G4/9/9/9/9/9/4K4 b G 1", st));
+
+    SearchLimits limits;
+    limits.nodes = 500;
+    SearchConfig cfg;
+    std::atomic<bool> stop{false};
+
+    SearchResult res = searcher->search(pos, *eval, limits, cfg, stop, nullptr);
+    EXPECT_EQ(res.best_move.to_usi(), "G*5b");
+    EXPECT_GT(res.score, 500);
 }
 

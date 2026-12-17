@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(shogi_ai VERSION 0.3.0 LANGUAGES CXX)
+project(shogi_ai VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,15 +36,19 @@ target_include_directories(shogi_core PUBLIC
 )
 target_link_libraries(shogi_core PUBLIC shogi_compile_options)
 
-# Engine library (evaluators, searchers, USI)
+# Engine library (evaluators, searchers, learning, USI)
 add_library(shogi_lib STATIC
     engine/src/eval/material.cpp
     engine/src/eval/pst.cpp
+    engine/src/eval/nnue.cpp
     engine/src/eval/evaluator_factory.cpp
     engine/src/search/tt.cpp
     engine/src/search/random_searcher.cpp
     engine/src/search/alphabeta_searcher.cpp
+    engine/src/search/mcts_searcher.cpp
     engine/src/search/searcher_factory.cpp
+    engine/src/learn/selfplay.cpp
+    engine/src/learn/nnue_trainer.cpp
     engine/src/usi/usi_engine.cpp
 )
 target_link_libraries(shogi_lib PUBLIC shogi_core Threads::Threads)

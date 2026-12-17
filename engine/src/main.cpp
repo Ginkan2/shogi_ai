@@ -2,6 +2,7 @@
 #include "shogi/core/movegen.hpp"
 #include "shogi/core/position.hpp"
 #include "shogi/core/zobrist.hpp"
+#include "shogi/learn/trainer.hpp"
 #include "shogi/usi/usi_engine.hpp"
 
 #include <chrono>
@@ -16,14 +17,16 @@
 namespace {
 
 void print_usage(const char* prog) {
-    std::cout << "shogi_engine 0.2.0\n"
+    std::cout << "shogi_engine 0.4.0\n"
               << "Usage:\n"
               << "  " << prog << "                               Start USI engine mode (default)\n"
               << "  " << prog << " usi                           Start USI engine mode\n"
               << "  " << prog << " arbiter                       Start rules arbiter mode (for Python tools)\n"
               << "  " << prog << " perft <depth> [sfen]          Run perft at given depth\n"
               << "  " << prog << " divide <depth> [sfen]         Run perft divide per root move\n"
-              << "  " << prog << " show [sfen]                   Display board and legal moves\n";
+              << "  " << prog << " show [sfen]                   Display board and legal moves\n"
+              << "  " << prog << " selfplay [options]            Generate self-play training data (.tsv)\n"
+              << "  " << prog << " train-nnue [options]          Train and export quantized .nnue weights\n";
 }
 
 std::string join_args(int argc, char* argv[], int start_idx) {
@@ -135,6 +138,49 @@ int main(int argc, char* argv[]) {
 
     if (cmd == "arbiter") {
         return run_arbiter();
+    }
+
+    if (cmd == "selfplay") {
+        shogi::SelfPlayConfig cfg;
+        for (int i = 2; i + 1 < argc; i += 2) {
+            const std::string k = argv[i];
+            const std::string v = argv[i + 1];
+            if (k == "--games") cfg.num_games = std::stoi(v);
+            else if (k == "--threads") cfg.threads = std::stoi(v);
+            else if (k == "--depth") cfg.depth = std::stoi(v);
+            else if (k == "--nodes") cfg.nodes = std::stoull(v);
+            else if (k == "--random-plies") cfg.random_plies = std::stoi(v);
+            else if (k == "--max-plies") cfg.max_plies = std::stoi(v);
+            else if (k == "--evaluator") cfg.evaluator_name = v;
+            else if (k == "--eval-file") cfg.eval_file = v;
+            else if (k == "--out") cfg.output_path = v;
+            else if (k == "--seed") cfg.seed = std::stoull(v);
+        }
+        shogi::run_selfplay(cfg);
+        return 0;
+    }
+
+    if (cmd == "train-nnue") {
+        shogi::TrainConfig cfg;
+        for (int i = 2; i + 1 < argc; i += 2) {
+            const std::string k = argv[i];
+            const std::string v = argv[i + 1];
+            if (k == "--data") cfg.data_path = v;
+            else if (k == "--out") cfg.output_path = v;
+            else if (k == "--epochs") cfg.epochs = std::stoi(v);
+            else if (k == "--batch-size") cfg.batch_size = std::stoi(v);
+            else if (k == "--threads") cfg.threads = std::stoi(v);
+            else if (k == "--lr") cfg.lr = std::stof(v);
+            else if (k == "--wd") cfg.weight_decay = std::stof(v);
+            else if (k == "--lambda") cfg.result_lambda = std::stof(v);
+            else if (k == "--seed") cfg.seed = std::stoull(v);
+        }
+        if (cfg.data_path.empty()) {
+            std::cerr << "Error: --data <selfplay.tsv> is required\n";
+            return 1;
+        }
+        shogi::run_nnue_training(cfg);
+        return 0;
     }
 
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {

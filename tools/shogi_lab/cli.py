@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from shogi_lab.benchmark import run_benchmark
 from shogi_lab.cui_play import play_cui
 from shogi_lab.match_runner import EngineSpec, TimeControl, load_openings, run_match
+from shogi_lab.train_nnue_torch import train_nnue_torch
 
 
 def _default_repo_root() -> Path:
@@ -82,6 +84,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_play.add_argument("--opt", action="append", help="USI option (Key=Value)")
     p_play.add_argument("--depth", type=int, default=None)
     p_play.add_argument("--movetime", type=int, default=1000, help="AI think time in ms")
+
+    # --- selfplay subcommand ---
+    p_sp = sub.add_parser("selfplay", help="Generate labeled self-play dataset (.tsv) via C++ engine")
+    p_sp.add_argument("--engine", type=Path, default=_default_engine_path())
+    p_sp.add_argument("--games", type=int, default=400)
+    p_sp.add_argument("--threads", type=int, default=16)
+    p_sp.add_argument("--depth", type=int, default=0)
+    p_sp.add_argument("--nodes", type=int, default=2000)
+    p_sp.add_argument("--random-plies", type=int, default=8)
+    p_sp.add_argument("--max-plies", type=int, default=220)
+    p_sp.add_argument("--evaluator", type=str, default="pst")
+    p_sp.add_argument("--eval-file", type=str, default="")
+    p_sp.add_argument("--out", type=Path, default=repo_root / "experiments" / "selfplay.tsv")
+    p_sp.add_argument("--seed", type=int, default=20261218)
+
+    # --- train-nnue subcommand ---
+    p_tr = sub.add_parser("train-nnue", help="Train and export quantized .nnue weights")
+    p_tr.add_argument("--backend", choices=["cpp", "torch"], default="cpp")
+    p_tr.add_argument("--engine", type=Path, default=_default_engine_path())
+    p_tr.add_argument("--data", type=Path, required=True)
+    p_tr.add_argument("--out", type=Path, default=repo_root / "data" / "weights" / "shogi_v1.nnue")
+    p_tr.add_argument("--epochs", type=int, default=20)
+    p_tr.add_argument("--batch-size", type=int, default=1024)
+    p_tr.add_argument("--threads", type=int, default=16)
+    p_tr.add_argument("--lr", type=float, default=0.004)
+    p_tr.add_argument("--wd", type=float, default=1e-4)
+    p_tr.add_argument("--lambda", dest="result_lambda", type=float, default=0.35)
+    p_tr.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args(argv)
 
@@ -156,6 +186,54 @@ def main(argv: Optional[List[str]] = None) -> int:
             movetime_ms=args.movetime if args.depth is None else None,
         )
         return 0
+
+    if args.command == "selfplay":
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(args.engine),
+            "selfplay",
+            "--games", str(args.games),
+            "--threads", str(args.threads),
+            "--depth", str(args.depth),
+            "--nodes", str(args.nodes),
+            "--random-plies", str(args.random_plies),
+            "--max-plies", str(args.max_plies),
+            "--evaluator", args.evaluator,
+            "--out", str(args.out),
+            "--seed", str(args.seed),
+        ]
+        if args.eval_file:
+            cmd += ["--eval-file", args.eval_file]
+        return subprocess.call(cmd)
+
+    if args.command == "train-nnue":
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        if args.backend == "torch":
+            train_nnue_torch(
+                data_path=args.data,
+                output_path=args.out,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                weight_decay=args.wd,
+                result_lambda=args.result_lambda,
+                seed=args.seed,
+            )
+            return 0
+        cmd = [
+            str(args.engine),
+            "train-nnue",
+            "--data", str(args.data),
+            "--out", str(args.out),
+            "--epochs", str(args.epochs),
+            "--batch-size", str(args.batch_size),
+            "--threads", str(args.threads),
+            "--lr", str(args.lr),
+            "--wd", str(args.wd),
+            "--lambda", str(args.result_lambda),
+            "--seed", str(args.seed),
+        ]
+        return subprocess.call(cmd)
 
     return 1
 
