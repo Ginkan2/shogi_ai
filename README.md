@@ -19,14 +19,14 @@
   - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
   - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（King-Bucketed Dual-Perspective Material-Residual NNUE `SHOGINN3`：`9玉バケット × 2,344 -> 128x2 -> 32 -> 1`、完全整数 `int16/int8` AVX2・AVX-VNNI `_mm256_dpbusd_epi32` 推論）**
 - **疎結合な探索部 (`search/`):**
-  - `alphabeta`（**Lazy SMP マルチスレッド探索**・ロックレス XOR 検証 4-way 64B 置換表・反復深化・Aspiration Windows・静止探索＋SEE・1手詰み判定 `mate1ply`・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
+  - `alphabeta`（**Lazy SMP マルチスレッド探索**・ロックレス XOR 検証 4-way 64B 置換表・**ルート専用 `df-pn` 長手数詰みソルバ**・1手/3手詰み判定・高速王手生成 `generate_checks`・反復深化・Aspiration Windows・静止探索＋SEE・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
   - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（序盤ランダム手数ゆらぎ＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
   - `train-nnue`: 仮想ファクタライザ（`W_global + W_bucket`）付きマルチスレッド C++ AdamW トレーナーによる量子化融合 `.nnue`（`SHOGINN3` 形式）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
-  - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力
+  - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力、および **USI `go mate <time|infinite>` 詰将棋探索** 対応
   - `arbiter` サブコマンドにより、Python 対局基盤へ C++ コア直結の正確なルール判定を提供
 
 ### Python 研究・対局基盤 (`tools/shogi_lab/`)
@@ -48,11 +48,11 @@ shogi_ai/
 │   ├── include/shogi/
 │   │   ├── core/               # types, bitboard, zobrist, position, movegen
 │   │   ├── eval/               # evaluator (IF), material, pst, nnue
-│   │   ├── search/             # searcher (IF), tt, random, alphabeta, mcts
+│   │   ├── search/             # searcher (IF), tt, mate_solver (3-ply/df-pn), random, alphabeta, mcts
 │   │   ├── learn/              # trainer (selfplay / NNUE training)
 │   │   └── usi/                # usi_engine
 │   ├── src/                    # 各モジュール実装・main.cpp
-│   └── tests/                  # GoogleTest 単体テスト (34テスト全合格)
+│   └── tests/                  # GoogleTest 単体テスト (38テスト全合格)
 ├── tools/shogi_lab/            # Python USI / 自動対局 / SPRT / ベンチ / KIF / CUI / PyTorch NNUE
 ├── data/
 │   ├── openings/               # 検証済み12戦型バランス開始局面集 (basic_openings.sfen)
@@ -102,7 +102,8 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 | `EvalFile` | string | `<empty>` | `Evaluator=nnue` 時に読み込む `.nnue` ファイルパス |
 | `Hash` | spin | `64` | 置換表サイズ (MB, 1–4096) |
 | `Threads` | spin | `1` | Lazy SMP 探索スレッド数 (1–32、対局時は 8〜16 推奨) |
-| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` / `UseSEE` / `UseMate1Ply` / `UseFutility` | check | `true` | 各探索手法の個別 ON/OFF（アブレーション実験用） |
+| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` / `UseSEE` / `UseMate1Ply` / `UseMate3Ply` / `UseMateSolver` / `UseFutility` | check | `true` (`UseMate3Ply` は `false`) | 各探索・詰み判定手法の個別 ON/OFF（アブレーション実験用） |
+| `MateSolverNodes` | spin | `15000` | ルート `df-pn` 詰みソルバの1手あたり最大ノード数 (0–500000) |
 
 ### CUI で人間 vs AI 対局
 
@@ -151,6 +152,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `AlphaBeta`（**8T Lazy SMP**）+ `shogi_v6_gen4.nnue`: **約 14.87〜16.95M NPS（終盤・戦術 21.17〜28.37M NPS）** / 平均到達深さ **9.10〜9.40**
   - `AlphaBeta`（**16T Lazy SMP**）+ `SHOGINN3 NNUE`: **約 21.84M NPS（+691.8%・最大 35.54M NPS）**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
+  - **`df-pn` 詰みソルバ (`go mate`):** 7手詰みを **< 1ms（792ノード）**、13手詰み（二枚飛車追い詰め）を **9ms（9,406ノード / 約 1.04M NPS）** で完全証明
 - **強さ検証（12戦型ペア開始局面）:**
   - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
   - `探索強化パック (SEE + 1手詰み + RFP/Futility/LMP)` ON vs OFF（100ms/手・48局）: **+34 -12 =2（72.9%、+172.0 ± 114.0 Elo）**

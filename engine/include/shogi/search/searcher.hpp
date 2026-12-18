@@ -51,6 +51,9 @@ struct SearchConfig {
     bool use_lmr = true;
     bool use_see = true;
     bool use_mate1ply = true;
+    bool use_mate3ply = false;
+    bool use_mate_solver = true;
+    int mate_solver_nodes = 15000;
     bool use_futility = true;
     uint64_t rng_seed = 0; // 0 = non-deterministic seed
 };

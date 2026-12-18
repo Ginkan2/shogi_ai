@@ -276,6 +276,183 @@ void generate_captures(const Position& pos, MoveList& list) {
 namespace {
 
 template <Color Us>
+void generate_checks_for_color(const Position& pos, MoveList& list) {
+    list.clear();
+
+    constexpr Color Them = ~Us;
+    const Square them_ksq = pos.king_square(Them);
+    if (them_ksq == SQ_NONE) return;
+
+    const Square our_ksq = pos.king_square(Us);
+    const Bitboard occ = pos.occupied();
+    const Bitboard our_pieces = pos.pieces(Us);
+    const Bitboard pinned = pos.pinned(Us);
+    const Bitboard dc_candidates = pos.blockers_for_king(Them) & our_pieces;
+    const bool in_check = pos.in_check();
+
+    // 1. King discovered checks (legal whether or not we are in check)
+    if (our_ksq != SQ_NONE && dc_candidates.test(our_ksq)) {
+        const Bitboard occ_no_king = occ ^ bb::square_bb(our_ksq);
+        Bitboard targets = bb::king_attacks(our_ksq) & ~our_pieces & ~bb::line_bb(them_ksq, our_ksq);
+        while (targets.any()) {
+            const Square to = targets.pop_lsb();
+            if (pos.attackers_to(Them, to, occ_no_king).none()) {
+                list.push(Move::make_move(our_ksq, to, make_piece(Us, KING), pos.piece_on(to), false));
+            }
+        }
+    }
+
+    Bitboard evasion_targets = ~our_pieces;
+    Bitboard drop_targets = pos.empty_bb();
+    if (in_check) {
+        const Bitboard checkers = pos.checkers();
+        if (checkers.more_than_one()) {
+            return; // Double check: only king evasions are legal
+        }
+        const Square checker_sq = checkers.lsb();
+        const Bitboard between = bb::between_bb(our_ksq, checker_sq);
+        evasion_targets = between | bb::square_bb(checker_sq);
+        drop_targets = between;
+    }
+
+    // Direct check target squares for each piece type of Us
+    Bitboard check_sq[PIECE_TYPE_NB]{};
+    check_sq[PAWN]   = bb::pawn_attacks(Them, them_ksq);
+    check_sq[LANCE]  = bb::lance_attacks(Them, them_ksq, occ);
+    check_sq[KNIGHT] = bb::knight_attacks(Them, them_ksq);
+    check_sq[SILVER] = bb::silver_attacks(Them, them_ksq);
+    check_sq[GOLD]   = bb::gold_attacks(Them, them_ksq);
+    check_sq[BISHOP] = bb::bishop_attacks(them_ksq, occ);
+    check_sq[ROOK]   = bb::rook_attacks(them_ksq, occ);
+    check_sq[PRO_PAWN]   = check_sq[GOLD];
+    check_sq[PRO_LANCE]  = check_sq[GOLD];
+    check_sq[PRO_KNIGHT] = check_sq[GOLD];
+    check_sq[PRO_SILVER] = check_sq[GOLD];
+    check_sq[HORSE]  = bb::horse_attacks(them_ksq, occ);
+    check_sq[DRAGON] = bb::dragon_attacks(them_ksq, occ);
+
+    // 2. Non-king board checking moves (direct + discovered)
+    const Bitboard movable_mask = in_check ? ~pinned : Bitboard::all();
+    const Bitboard promo_zone = bb::promotion_zone_bb(Us);
+
+    auto gen_piece_checks = [&](PieceType pt, auto attack_fn) {
+        const bool promotable = can_promote(pt);
+        const Piece moved = make_piece(Us, pt);
+        const Bitboard direct_unprom = check_sq[pt];
+        const Bitboard direct_prom = promotable ? check_sq[promote_piece_type(pt)] : Bitboard::empty();
+
+        Bitboard bb_pieces = pos.pieces(Us, pt) & movable_mask;
+        while (bb_pieces.any()) {
+            const Square from = bb_pieces.pop_lsb();
+            Bitboard att = attack_fn(from) & evasion_targets;
+            if (!in_check && pinned.test(from)) {
+                att &= bb::line_bb(our_ksq, from);
+            }
+            if (att.none()) continue;
+
+            if (dc_candidates.test(from)) {
+                const Bitboard dc_line = bb::line_bb(them_ksq, from);
+                Bitboard dc_targets = att & ~dc_line;
+                if (dc_targets.any()) {
+                    emit_board_moves<Us>(pos, pt, from, dc_targets, list);
+                }
+                att &= dc_line;
+                if (att.none()) continue;
+            }
+
+            if (promotable) {
+                const bool from_in_zone = is_promotion_zone(Us, from);
+                Bitboard prom_targets = from_in_zone ? (att & direct_prom) : (att & direct_prom & promo_zone);
+                while (prom_targets.any()) {
+                    const Square to = prom_targets.pop_lsb();
+                    list.push(Move::make_move(from, to, moved, pos.piece_on(to), true));
+                }
+                Bitboard unprom_targets = att & direct_unprom;
+                while (unprom_targets.any()) {
+                    const Square to = unprom_targets.pop_lsb();
+                    if (!must_promote(Us, pt, to)) {
+                        list.push(Move::make_move(from, to, moved, pos.piece_on(to), false));
+                    }
+                }
+            } else {
+                Bitboard targets = att & direct_unprom;
+                while (targets.any()) {
+                    const Square to = targets.pop_lsb();
+                    list.push(Move::make_move(from, to, moved, pos.piece_on(to), false));
+                }
+            }
+        }
+    };
+
+    gen_piece_checks(PAWN,   [&](Square sq) { return bb::pawn_attacks(Us, sq); });
+    gen_piece_checks(LANCE,  [&](Square sq) { return bb::lance_attacks(Us, sq, occ); });
+    gen_piece_checks(KNIGHT, [&](Square sq) { return bb::knight_attacks(Us, sq); });
+    gen_piece_checks(SILVER, [&](Square sq) { return bb::silver_attacks(Us, sq); });
+    gen_piece_checks(BISHOP, [&](Square sq) { return bb::bishop_attacks(sq, occ); });
+    gen_piece_checks(ROOK,   [&](Square sq) { return bb::rook_attacks(sq, occ); });
+    gen_piece_checks(GOLD,       [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_piece_checks(PRO_PAWN,   [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_piece_checks(PRO_LANCE,  [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_piece_checks(PRO_KNIGHT, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_piece_checks(PRO_SILVER, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_piece_checks(HORSE,      [&](Square sq) { return bb::horse_attacks(sq, occ); });
+    gen_piece_checks(DRAGON,     [&](Square sq) { return bb::dragon_attacks(sq, occ); });
+
+    // 3. Drop checks (ordered with high-value / close checks)
+    const Hand h = pos.hand(Us);
+    if (h.empty() || drop_targets.none()) return;
+
+    const Bitboard rank_last = (Us == BLACK) ? bb::rank_bb(RANK_1) : bb::rank_bb(RANK_9);
+    const Bitboard rank_last2 = rank_last | ((Us == BLACK) ? bb::rank_bb(RANK_2) : bb::rank_bb(RANK_8));
+
+    if (h.has(GOLD)) {
+        Bitboard targets = drop_targets & check_sq[GOLD];
+        while (targets.any()) list.push(Move::make_drop(GOLD, targets.pop_lsb(), Us));
+    }
+    if (h.has(ROOK)) {
+        Bitboard targets = drop_targets & check_sq[ROOK];
+        while (targets.any()) list.push(Move::make_drop(ROOK, targets.pop_lsb(), Us));
+    }
+    if (h.has(SILVER)) {
+        Bitboard targets = drop_targets & check_sq[SILVER];
+        while (targets.any()) list.push(Move::make_drop(SILVER, targets.pop_lsb(), Us));
+    }
+    if (h.has(BISHOP)) {
+        Bitboard targets = drop_targets & check_sq[BISHOP];
+        while (targets.any()) list.push(Move::make_drop(BISHOP, targets.pop_lsb(), Us));
+    }
+    if (h.has(KNIGHT)) {
+        Bitboard targets = drop_targets & check_sq[KNIGHT] & ~rank_last2;
+        while (targets.any()) list.push(Move::make_drop(KNIGHT, targets.pop_lsb(), Us));
+    }
+    if (h.has(LANCE)) {
+        Bitboard targets = drop_targets & check_sq[LANCE] & ~rank_last;
+        while (targets.any()) list.push(Move::make_drop(LANCE, targets.pop_lsb(), Us));
+    }
+    if (h.has(PAWN)) {
+        Bitboard targets = drop_targets & check_sq[PAWN] & ~rank_last;
+        if (targets.any()) {
+            const Square to = targets.lsb();
+            if ((pos.pieces(Us, PAWN) & bb::file_bb(file_of(to))).none() && !pos.is_pawn_drop_mate(to)) {
+                list.push(Move::make_drop(PAWN, to, Us));
+            }
+        }
+    }
+}
+
+} // namespace
+
+void generate_checks(const Position& pos, MoveList& list) {
+    if (pos.side_to_move() == BLACK) {
+        generate_checks_for_color<BLACK>(pos, list);
+    } else {
+        generate_checks_for_color<WHITE>(pos, list);
+    }
+}
+
+namespace {
+
+template <Color Us>
 Move find_mate_in_1_for_color(const Position& pos) {
     constexpr Color Them = ~Us;
     const Square them_ksq = pos.king_square(Them);

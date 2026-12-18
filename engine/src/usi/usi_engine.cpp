@@ -2,6 +2,7 @@
 #include "shogi/core/bitboard.hpp"
 #include "shogi/core/movegen.hpp"
 #include "shogi/core/zobrist.hpp"
+#include "shogi/search/mate_solver.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -110,6 +111,9 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << "option name UseLMR type check default " << (config_.use_lmr ? "true" : "false") << '\n';
     oss << "option name UseSEE type check default " << (config_.use_see ? "true" : "false") << '\n';
     oss << "option name UseMate1Ply type check default " << (config_.use_mate1ply ? "true" : "false") << '\n';
+    oss << "option name UseMate3Ply type check default " << (config_.use_mate3ply ? "true" : "false") << '\n';
+    oss << "option name UseMateSolver type check default " << (config_.use_mate_solver ? "true" : "false") << '\n';
+    oss << "option name MateSolverNodes type spin default " << config_.mate_solver_nodes << " min 0 max 500000\n";
     oss << "option name UseFutility type check default " << (config_.use_futility ? "true" : "false") << '\n';
     oss << "usiok";
     write_line(out, oss.str());
@@ -177,6 +181,12 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         config_.use_see = parse_bool(value);
     } else if (name == "UseMate1Ply") {
         config_.use_mate1ply = parse_bool(value);
+    } else if (name == "UseMate3Ply") {
+        config_.use_mate3ply = parse_bool(value);
+    } else if (name == "UseMateSolver") {
+        config_.use_mate_solver = parse_bool(value);
+    } else if (name == "MateSolverNodes") {
+        config_.mate_solver_nodes = std::clamp(std::stoi(value), 0, 500000);
     } else if (name == "UseFutility") {
         config_.use_futility = parse_bool(value);
     }
@@ -243,9 +253,26 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
     ensure_components();
 
     SearchLimits limits;
+    bool is_mate_search = false;
+    int64_t mate_time_ms = 10000;
     std::string token;
     while (iss >> token) {
-        if (token == "btime") {
+        if (token == "mate") {
+            is_mate_search = true;
+            std::string arg;
+            if (iss >> arg) {
+                if (arg == "infinite") {
+                    mate_time_ms = 0;
+                    limits.infinite = true;
+                } else {
+                    try {
+                        mate_time_ms = std::max<int64_t>(1, std::stoll(arg));
+                    } catch (...) {
+                        mate_time_ms = 10000;
+                    }
+                }
+            }
+        } else if (token == "btime") {
             iss >> limits.time_ms[BLACK];
         } else if (token == "wtime") {
             iss >> limits.time_ms[WHITE];
@@ -270,6 +297,45 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
 
     stop_flag_.store(false, std::memory_order_release);
     current_search_infinite_ = limits.infinite;
+
+    if (is_mate_search) {
+        search_thread_ = std::thread([this, mate_time_ms, &out]() {
+            DfpnSolver solver(20); // 1M entries (32 MB) for standalone tsume solving
+            const MateResult mr = solver.solve(pos_, 0, mate_time_ms, stop_flag_, 61);
+
+            const uint64_t nps = (mr.time_ms > 0)
+                                     ? (mr.nodes * 1000ULL / static_cast<uint64_t>(mr.time_ms))
+                                     : (mr.nodes * 1000ULL);
+            if (mr.status == MateStatus::PROVEN && !mr.pv.empty()) {
+                std::ostringstream info;
+                info << "info depth " << mr.pv.size()
+                     << " score mate " << mr.pv.size()
+                     << " nodes " << mr.nodes
+                     << " time " << mr.time_ms
+                     << " nps " << nps
+                     << " pv";
+                std::ostringstream cm;
+                cm << "checkmate";
+                for (Move m : mr.pv) {
+                    info << ' ' << m.to_usi();
+                    cm << ' ' << m.to_usi();
+                }
+                write_line(out, info.str());
+                write_line(out, cm.str());
+            } else if (mr.status == MateStatus::DISPROVEN) {
+                std::ostringstream info;
+                info << "info nodes " << mr.nodes << " time " << mr.time_ms << " nps " << nps;
+                write_line(out, info.str());
+                write_line(out, "checkmate nomate");
+            } else {
+                std::ostringstream info;
+                info << "info nodes " << mr.nodes << " time " << mr.time_ms << " nps " << nps;
+                write_line(out, info.str());
+                write_line(out, "checkmate timeout");
+            }
+        });
+        return;
+    }
 
     search_thread_ = std::thread([this, limits, &out]() {
         auto on_info = [this, &out](const SearchInfo& info) {

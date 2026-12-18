@@ -43,6 +43,7 @@ add_library(shogi_lib STATIC
     engine/src/eval/nnue.cpp
     engine/src/eval/evaluator_factory.cpp
     engine/src/search/tt.cpp
+    engine/src/search/mate_solver.cpp
     engine/src/search/random_searcher.cpp
     engine/src/search/alphabeta_searcher.cpp
     engine/src/search/mcts_searcher.cpp
@@ -70,6 +71,7 @@ if(SHOGI_BUILD_TESTS)
         engine/tests/test_movegen.cpp
         engine/tests/test_perft.cpp
         engine/tests/test_search_usi.cpp
+        engine/tests/test_mate_solver.cpp
     )
     target_link_libraries(shogi_tests PRIVATE shogi_lib GTest::gtest_main)
     gtest_discover_tests(shogi_tests)

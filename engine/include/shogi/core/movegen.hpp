@@ -50,6 +50,10 @@ void generate_legal(const Position& pos, MoveList& list);
 // Precondition: !pos.in_check() (when in check, use generate_legal for evasions).
 void generate_captures(const Position& pos, MoveList& list);
 
+// Generate all strictly legal checking moves (direct checks, discovered checks, and drops).
+// Works whether or not pos.in_check() is currently true (including counter-checks).
+void generate_checks(const Position& pos, MoveList& list);
+
 // Fast exact 1-ply checkmate detector (zero false positives).
 // Precondition: !pos.in_check(). Returns a mating Move if found, else Move::none().
 Move find_mate_in_1(const Position& pos);

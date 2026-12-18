@@ -371,6 +371,20 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
         }
     }
 
+    // 4-ext. Optional shallow 3-ply mate check
+    if (config_.use_mate3ply && !is_root && !in_check && (depth == 2 || depth == 3)) {
+        const Move mate3 = find_mate_in_3(pos, false);
+        if (!mate3.is_none()) {
+            const Score mate_score = SCORE_MATE - ply - 3;
+            w.pv_table_[ply][0] = mate3;
+            w.pv_len_[ply] = 1;
+            if (config_.use_tt) {
+                tt_.store(pos_key, mate3, score_to_tt(mate_score, ply), depth, BOUND_LOWER);
+            }
+            return mate_score;
+        }
+    }
+
     Score static_eval = -SCORE_INFINITE;
     const bool can_prune = (!is_pv && !in_check && !is_root);
     if (can_prune) {
@@ -600,6 +614,45 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
                 on_info(info);
             }
             return result;
+        }
+    }
+
+    // Root df-pn forced mate shortcut (zero NPS overhead on normal search; exits in <1us if no checks)
+    if (config_.use_mate_solver && config_.mate_solver_nodes > 0 && !limits.infinite) {
+        uint64_t dfpn_nodes = static_cast<uint64_t>(config_.mate_solver_nodes);
+        if (limits.nodes > 0) {
+            dfpn_nodes = std::min<uint64_t>(dfpn_nodes, limits.nodes / 8);
+        }
+        const int64_t dfpn_time_ms = (hard_time_limit_ms_ > 0)
+                                         ? std::clamp<int64_t>(hard_time_limit_ms_ / 12, 2, 20)
+                                         : 20;
+        if (dfpn_nodes >= 64) {
+            const MateResult mr = mate_solver_.solve(pos, dfpn_nodes, dfpn_time_ms, stop_flag, 25);
+            if (mr.status == MateStatus::PROVEN && !mr.pv.empty()) {
+                const int plies = static_cast<int>(mr.pv.size());
+                result.best_move = mr.pv[0];
+                result.ponder_move = (mr.pv.size() > 1) ? mr.pv[1] : Move::none();
+                result.score = SCORE_MATE - plies;
+                result.depth = plies;
+                result.nodes = mr.nodes;
+                result.pv = mr.pv;
+                result.time_ms = elapsed_ms();
+                if (on_info) {
+                    SearchInfo info;
+                    info.depth = plies;
+                    info.seldepth = plies;
+                    info.score = result.score;
+                    info.nodes = mr.nodes;
+                    info.time_ms = result.time_ms;
+                    info.nps = (result.time_ms > 0)
+                                   ? (mr.nodes * 1000ULL / static_cast<uint64_t>(result.time_ms))
+                                   : (mr.nodes * 1000ULL);
+                    info.hashfull = config_.use_tt ? tt_.hashfull() : 0;
+                    info.pv = result.pv;
+                    on_info(info);
+                }
+                return result;
+            }
         }
     }
 

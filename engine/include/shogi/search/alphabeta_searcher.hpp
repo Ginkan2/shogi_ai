@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shogi/search/mate_solver.hpp"
 #include "shogi/search/searcher.hpp"
 #include "shogi/search/tt.hpp"
 
@@ -93,6 +94,9 @@ private:
     // Shared lockless 4-way Transposition Table
     TranspositionTable tt_;
     int configured_hash_mb_ = 64;
+
+    // Root df-pn mate solver (2 MB, O(1) generation clear)
+    DfpnSolver mate_solver_{16};
 
     // Persistent worker states (keeps history across moves for all threads)
     std::vector<std::unique_ptr<WorkerState>> workers_;
