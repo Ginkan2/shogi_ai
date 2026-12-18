@@ -62,7 +62,7 @@ shogi_ai/
 │   └── tests/                  # Python 統計・CSA・定跡・対応のある検定テスト (unittest 10テスト全合格)
 ├── data/
 │   ├── anchors.json            # 凍結アンカーバイナリ＋固定基準相手定義 (PST / Gen2 / Gen4)
-│   ├── books/                  # Floodgate 実戦定跡 (floodgate_book.txt, SHOGIBOOK1, 1,982局面)
+│   ├── books/                  # Floodgate 実戦定跡 (floodgate_book.txt, SHOGIBOOK1, 43,198局面 / 49,259手, 2024+2025年11月 100,401局)
 │   ├── openings/               # 実戦Floodgate500局面 (floodgate_500.sfen) / 自然自己対局500局面 (natural_500.sfen) / 旧ランダム500局面 (balanced_500.sfen)
 │   ├── suites/                 # ベンチマーク・戦術集 (bench_positions.json) & 実戦序盤評価集 (floodgate_opening_eval.json)
 │   └── weights/                # 学習済み .nnue 重み配置先（git 管理外）
@@ -125,22 +125,23 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 ```bash
 # 1. 自然序盤（浅い探索候補サンプリング＋実戦開始局面ミックス＋序盤記録強化）で自己対局データ生成
 .venv/bin/python -m shogi_lab selfplay \
-  --games 18000 --threads 22 --nodes 10000 --opening-mode shallow \
+  --games 20000 --threads 22 --nodes 30000 --opening-mode shallow \
   --opening-margin 55 --opening-depth 3 --opening-temp 30 \
+  --openings-file experiments/floodgate_2024_train_20k.sfen --openings-ratio 0.5 \
   --record-early-plies --early-ply-max 28 --late-sample-prob 0.70 \
-  --evaluator nnue --eval-file data/weights/shogi_v9_halfkp.nnue \
-  --out experiments/selfplay_gen7_natural_18k.tsv
+  --evaluator nnue --eval-file data/weights/shogi_v12_halfkp.nnue \
+  --out experiments/selfplay_gen9_deep30k_20k.tsv
 
-# 2. HalfKP 量子化 NNUE の学習（序盤重み付け --opening-weight 4.0 対応）
+# 2. HalfKP 量子化 NNUE の学習（100% 純自然自己対局 308万局面・序盤重み付け --opening-weight 3.5）
 .venv/bin/python -m shogi_lab train-nnue \
-  --backend cpp --data experiments/selfplay_gen7_natural_18k.tsv \
-  --out data/weights/shogi_v11_halfkp.nnue --epochs 3 --threads 12 --lr 0.0009 --wd 0.06 --lambda 0.08 \
-  --opening-weight 4.0 --opening-ply-max 24
+  --backend cpp --data experiments/train_pure_natural_308m.tsv \
+  --out data/weights/shogi_v13_halfkp.nnue --epochs 4 --threads 12 --lr 0.0009 --wd 0.06 --lambda 0.08 \
+  --opening-weight 3.5 --opening-ply-max 28
 
 # 3. 水匠5審判（YaneuraOu+Suisho5）による全1,000局面 cp損失＆対応のある統計検定
 .venv/bin/python -m shogi_lab eval-opening \
-  --suite data/suites/floodgate_opening_eval.json --name HalfKP_v11_Book \
-  --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v11_halfkp.nnue \
+  --suite data/suites/floodgate_opening_eval.json --name HalfKP_v13_Book \
+  --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v13_halfkp.nnue \
   --opt BookFile=data/books/floodgate_book.txt --opt BookMaxPly=30 --nodes 15000 \
   --referee tools/referee/YaneuraOu_suisho5 --referee-opt FV_SCALE=24 --referee-opt USI_OwnBook=false --referee-opt BookFile=no_book \
   --referee-nodes 100000 --referee-cache experiments/referee_cache_suisho5_100k.json \
@@ -148,7 +149,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 
 # 4. 実戦開始局面集 (floodgate_500.sfen) ＆凍結アンカーバイナリに対する Pentanomial ガントレット検証
 .venv/bin/python -m shogi_lab gauntlet \
-  --name HalfKP_v11 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v11_halfkp.nnue \
+  --name HalfKP_v13 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v13_halfkp.nnue \
   --openings data/openings/floodgate_500.sfen --games 200 --movetime 100 --concurrency 12
 ```
 
@@ -176,25 +177,33 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 - **序盤精度評価（やねうら王＋水匠5 審判・実戦 Floodgate 120局・1〜30手目 全1,000局面・クリーンコミット・学習非重複）:**
   - 審判条件：`YaneuraOu + Suisho5 (nn.bin, FV_SCALE=24, 100kノード≒depth14, Book OFF)`、候補エンジン `15,000ノード`（全1,000局面を JSON 保存し同一局面ペアで t検定・Wilcoxon検定・McNemar検定を実施）
 
-  | モデル | 施策・条件 | 全体平均 cp損失 | 1〜10手目 | 21〜30手目 | ≥100cp悪手 | 水匠5 Top-1 | vs `v9` 検定 (`t-p` / `W-p`) | 保存ログ (git) |
-  | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-  | `Anchor_PST` | 手動 PSQT | 86.1 ± 7.5 cp | 92.7 cp | 84.7 cp | 29.1% | 20.0% | — | `experiments/opening_suisho5_Anchor_PST.json` (`8b0914e`) |
-  | `Anchor_Gen4` (`v6`) | 従来ランダム | 55.9 ± 6.2 cp | 31.5 cp | 74.7 cp | 20.5% | 35.7% | — | `experiments/opening_suisho5_Anchor_Gen4.json` (`8b0914e`) |
-  | `HalfKP_v9` (Gen6) | 従来ランダム | 55.9 ± 6.5 cp | 33.4 cp | 80.0 cp | 20.8% | 36.8% | 基準 | `experiments/opening_suisho5_HalfKP_v9.json` (`8b0914e`) |
-  | `HalfKP_v10` (Gen7) | 自然序盤 (`1.0x`) | 51.1 ± 6.5 cp | 25.9 cp | 77.3 cp | 17.2% | 39.6% | `Δ=-4.8 cp` (`0.147` / `0.012`) | `experiments/opening_suisho5_HalfKP_v10.json` (`8b0914e`) |
-  | **`HalfKP_v11`** | **自然序盤＋序盤重み `4.0x`（定跡なし）** | **47.0 ± 6.0 cp** | 27.8 cp | **63.1 cp** | 17.2% | **41.8%** | **`Δ=-8.9 ± 6.5 cp` (`0.0069` / `0.0004`)** | `experiments/opening_suisho5_HalfKP_v11.json` (`14b004f`) |
-  | **`HalfKP_v11 + Book`** | **上記＋実戦定跡 `floodgate_book.txt`** | **37.2 ± 5.2 cp** | **16.2 cp** | **54.8 cp** | **13.2%** (`1–10: 3.6%`) | **44.1%** | **`Δ=-18.7 ± 6.5 cp` (`<0.0001` / `<0.0001`)** | `experiments/opening_suisho5_HalfKP_v11_Book.json` (`14b004f`) |
+  | モデル | 施策・条件 | 全体平均 cp損失 | 1〜10手目 | 11〜20手目 | 21〜30手目 | ≥100cp悪手 | 水匠5 Top-1 | 対応のある検定 (`t-p` / `W-p`) | 保存ログ (git) |
+  | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+  | `Anchor_PST` | 手動 PSQT (15k) | 86.1 ± 7.5 cp | 92.7 cp | 80.2 cp | 84.7 cp | 29.1% | 20.0% | — | `experiments/opening_suisho5_Anchor_PST.json` (`8b0914e`) |
+  | `Anchor_Gen4` (`v6`) | 従来ランダム (15k) | 55.9 ± 6.2 cp | 31.5 cp | 64.5 cp | 74.7 cp | 20.5% | 35.7% | — | `experiments/opening_suisho5_Anchor_Gen4.json` (`8b0914e`) |
+  | `HalfKP_v9` (Gen6) | 従来ランダム (15k) | 55.9 ± 6.5 cp | 33.4 cp | 57.0 cp | 80.0 cp | 20.8% | 36.8% | 基準 | `experiments/opening_suisho5_HalfKP_v9.json` (`8b0914e`) |
+  | `HalfKP_v10` (Gen7) | 自然序盤 `1.0x` (15k) | 51.1 ± 6.5 cp | 25.9 cp | 53.3 cp | 77.3 cp | 17.2% | 39.6% | vs `v9`: `Δ=-4.8 cp` (`0.147` / `0.012`) | `experiments/opening_suisho5_HalfKP_v10.json` (`8b0914e`) |
+  | `HalfKP_v11` (Gen7) | 自然序盤＋重み `4.0x` (15k) | 47.0 ± 6.0 cp | 27.8 cp | 52.5 cp | 63.1 cp | 17.2% | 41.8% | vs `v9`: `Δ=-8.9 ± 6.5 cp` (`0.0069` / `0.0004`) | `experiments/opening_suisho5_HalfKP_v11.json` (`14b004f`) |
+  | `HalfKP_v12` (Gen8) | 深探索25k 2万局＋`3.5x` (15k) | 42.5 ± 5.3 cp | 23.2 cp | 41.2 cp | 65.5 cp | 15.4% | 44.6% | vs `v11`: `Δ=-4.5 ± 5.6 cp` (`0.116` / `0.096`) | `experiments/opening_suisho5_HalfKP_v12_clean.json` (`3f1add9`) |
+  | **`HalfKP_v13` (Gen9)** | **純自然308万局（Gen7-9・30k）単体 (15k)** | **43.0 ± 6.3 cp** | **23.3 cp** | **41.1 cp** | 67.1 cp | **14.1%** | 43.2% | **vs `v9`: `Δ=-12.9 ± 6.4 cp` (`0.0001` / `<0.0001`)** | `experiments/opening_suisho5_HalfKP_v13.json` (`3f1add9`) |
+  | **`HalfKP_v13 + Big Book`** | **上記＋10万局定跡43,198局面 (15k)** | **31.5 ± 5.8 cp** | **14.0 cp** | **28.3 cp** | **54.4 cp** | **10.0%** (`1–10: 4.7%`) | **49.5%** | **vs `v9`: `Δ=-24.4 ± 6.8 cp` (`<0.0001` / `<0.0001`)** | `experiments/opening_suisho5_HalfKP_v13_Book.json` (`3f1add9`) |
+  | `HalfKP_v11` (100ms) | 実戦時間条件・定跡なし (100ms) | 41.9 ± 5.1 cp | 25.1 cp | 42.9 cp | 59.9 cp | 14.7% | 38.0% | — | `experiments/opening_suisho5_HalfKP_v11_100ms.json` (`b3d70af`) |
+  | **`HalfKP_v13` (100ms)** | **純自然308万局・定跡なし (100ms)** | **36.0 ± 4.8 cp** | **21.2 cp** | **35.6 cp** | **53.1 cp** | **12.8%** | 39.1% | **vs `v11_100ms`: `Δ=-5.9 ± 3.8 cp` (`0.0025` / `0.0022`)** | `experiments/opening_suisho5_HalfKP_v13_100ms.json` (`3f1add9`) |
+  | **`HalfKP_v13 + Big Book` (100ms)** | **純自然308万局＋10万局定跡 (100ms)** | **25.9 ± 4.2 cp** | **11.3 cp** | **25.0 cp** | **43.2 cp** | **8.4%** (`1–10: 3.6%`) | **49.0%** | **vs `v13_100ms`: `Δ=-10.1 ± 3.1 cp` (`<0.0001` / `<0.0001`)** | `experiments/opening_suisho5_HalfKP_v13_Book_100ms.json` (`3f1add9`) |
 
 - **強さ検証（公式 Pentanomial 凍結アンカーガントレット・クリーンコミット・全ログ `experiments/` 保存済み）:**
   - **実戦 Floodgate 500局面集（`data/openings/floodgate_500.sfen`、2025年12月・学習非重複・凍結アンカーバイナリ `tools/anchors/shogi_engine_anchor`・`UseSearchV2=false`・1手100ms・1T）:**
 
   | 評価対象モデル | vs 凍結 `Anchor_PST` (200局) | vs 凍結 `Anchor_Gen2` (200局) | vs 凍結 `Anchor_Gen4` (400局) | 保存ログ (git) |
   | :--- | :--- | :--- | :--- | :--- |
-  | **`HalfKP_v11` (`shogi_v11_halfkp.nnue`, 定跡なし)** | **88.5%** (`+354.5 ± 73.3`) `Penta=[0,0,23,0,77]` | **83.0%** (`+275.5 ± 68.6`) `Penta=[4,0,26,0,70]` | **71.9%** (`+163.0 ± 37.3`, **400局**) `Penta=[13,3,82,0,102]` | `experiments/gauntlet_clean_floodgate_HalfKP_v11/`, `experiments/gauntlet_clean_floodgate_HalfKP_v11_vs_gen4/` (`14b004f`) |
+  | `HalfKP_v11` (`shogi_v11_halfkp.nnue`, 定跡なし) | 88.5% (`+354.5 ± 73.3`) `Penta=[0,0,23,0,77]` | 83.0% (`+275.5 ± 68.6`) `Penta=[4,0,26,0,70]` | 71.9% (`+163.0 ± 37.3`, 400局) `Penta=[13,3,82,0,102]` | `experiments/gauntlet_clean_floodgate_HalfKP_v11/`, `experiments/gauntlet_clean_floodgate_HalfKP_v11_vs_gen4/` (`14b004f`) |
+  | **`HalfKP_v13` (`shogi_v13_halfkp.nnue`, 純自然308万局・定跡なし)** | **91.8%** (`+418.5 ± 95.5`) `Penta=[1,0,14,1,84]` | **86.8%** (`+326.4 ± 77.6`) `Penta=[3,0,20,1,76]` | **81.9%** (`+261.9 ± 44.8`, **400局**) `Penta=[7,0,57,3,133]` | `experiments/gauntlet_clean_floodgate_HalfKP_v13/`, `experiments/gauntlet_clean_floodgate_HalfKP_v13_vs_gen4/` (`3f1add9`) |
 
   - 直接比較（`floodgate_500.sfen` / クリーンコミット / 各200局・100ペア）:
-    - **`HalfKP_v11` (`open_w=4.0`) vs `HalfKP_v10` (`open_w=1.0`)**: **55.5%** (`+38.4 ± 47.7`, `Penta=[19,0,50,2,29]`) — `experiments/match_clean_floodgate_ow40_vs_v10/` (`30e10b7`)
-    - **`HalfKP_v11 + BookFile` vs `HalfKP_v11`（定跡なし）**: **51.0%** (`+6.9 ± 48.5`, `Penta=[24,1,47,3,25]`) — `experiments/match_clean_floodgate_v11_book_vs_nobook/` (`14b004f`)（※ `floodgate_500` は既に8〜24手目開始のため初手からの定跡効果は上記水匠5 cp損失 `-9.8 ± 3.5 cp, p<0.0001` に顕著に表れます）
+    - `HalfKP_v11` (`open_w=4.0`) vs `HalfKP_v10` (`open_w=1.0`): **55.5%** (`+38.4 ± 47.7`, `Penta=[19,0,50,2,29]`) — `experiments/match_clean_floodgate_ow40_vs_v10/` (`30e10b7`)
+    - **`HalfKP_v12` (Gen8・25k 2万局) vs `HalfKP_v11` (Gen7)**: **57.0%** (`+49.0 ± 51.2`, `Penta=[21,0,43,2,34]`) — `experiments/match_clean_floodgate_v12_vs_v11/` (`3f1add9`)
+    - **`HalfKP_v13` (Gen9・30k 2万局・純自然308万) vs `HalfKP_v12` (Gen8)**: **59.8%** (`+68.6 ± 45.3`, `Penta=[12,1,55,0,32]`) — `experiments/match_clean_floodgate_v13_vs_v12/` (`3f1add9`)
+    - `HalfKP_v13 + Big Book` (43k局面) vs `HalfKP_v13`（定跡なし）: **47.8%** (`-15.6 ± 46.8`, `Penta=[25,2,51,1,21]`, 有意差なし) — `experiments/match_clean_floodgate_v13_bigbook_vs_nobook/` (`3f1add9`)（※ `floodgate_500` は既に8〜24手目開始かつ固定 `movetime 100` で時間節約が効かない条件。初手〜30手目の実戦序盤精度では `36.0 -> 25.9 cp` / `Δ=-10.1 ± 3.1 cp, p<0.0001` と大幅改善）
     - 参考（旧非凍結・`UseSearchV2=true` 時）: `HalfKP_v9` vs `Gen4` = 59.2% (`+65.0 ± 45.6`), `HalfKP_v10` vs `Gen4` = 68.8% (`+137.0 ± 35.6`), `HalfKP_v10` vs `v9` = 55.8% (`+40.1 ± 47.3`)
 
   - **従来ランダム開始500局面集（`data/openings/balanced_500.sfen`・過去比較用アーカイブ）:**
