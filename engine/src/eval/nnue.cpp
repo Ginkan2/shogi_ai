@@ -17,12 +17,12 @@ namespace {
 
 constexpr char NNUE_MAGIC_V3[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '3'};
 constexpr char NNUE_MAGIC_V4[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '4'};
+constexpr char NNUE_MAGIC_V5[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '5'};
 
 constexpr int HAND_OFFSET[PIECE_HAND_NB] = {0, 0, 18, 22, 26, 30, 32, 34};
 constexpr int HAND_MAX[PIECE_HAND_NB]    = {0, 18, 4, 4, 4, 2, 2, 4};
 
-// Maps PieceType (1..14) -> merged HalfKP non-king slot [0..8], or -1 for KING.
-// Promoted P/L/N/S share slot 4 with GOLD (identical movement geometry).
+// Maps PieceType (1..14) -> merged HalfKP non-king slot [0..8], or -1 for KING (SHOGINN4).
 constexpr int HKP_PIECE_SLOT[PIECE_TYPE_NB] = {
     -1, // NO_PIECE_TYPE
      0, // PAWN
@@ -39,6 +39,27 @@ constexpr int HKP_PIECE_SLOT[PIECE_TYPE_NB] = {
      4, // PRO_SILVER
      7, // HORSE
      8, // DRAGON
+};
+
+// Maps PieceType (1..14) -> endgame-sharpened slot [0..10], or -1 for KING (SHOGINN5).
+// Separates Gold (4), Tokin/+P (5), and promoted minor pieces +L/+N/+S (6) because
+// capturing a Gold hands the opponent a Gold while capturing a Tokin hands only a Pawn!
+constexpr int V5_PIECE_SLOT[PIECE_TYPE_NB] = {
+    -1, // NO_PIECE_TYPE
+     0, // PAWN
+     1, // LANCE
+     2, // KNIGHT
+     3, // SILVER
+     7, // BISHOP
+     8, // ROOK
+     4, // GOLD
+    -1, // KING (handled separately: own king = bucket, enemy king = plane 22)
+     5, // PRO_PAWN (Tokin)
+     6, // PRO_LANCE
+     6, // PRO_KNIGHT
+     6, // PRO_SILVER
+     9, // HORSE
+    10, // DRAGON
 };
 
 inline Square orient_square(Color perspective, Square sq) {
@@ -160,26 +181,98 @@ NnueNetwork::NnueNetwork(uint32_t ver) {
 }
 
 void NnueNetwork::init_zero(uint32_t ver) {
-    version = (ver == 3) ? 3 : 4;
+    version = (ver == 3) ? 3 : ((ver == 4) ? 4 : 5);
     if (version == 3) {
         h1 = V3_H1;
         num_buckets = V3_BUCKETS;
         base_dim = V3_BASE_DIM;
-    } else {
+        num_out_buckets = 1;
+    } else if (version == 4) {
         h1 = V4_H1;
         num_buckets = V4_BUCKETS;
         base_dim = V4_BASE_DIM;
+        num_out_buckets = 1;
+    } else {
+        h1 = V5_H1;
+        num_buckets = V5_BUCKETS;
+        base_dim = V5_BASE_DIM;
+        num_out_buckets = V5_OUT_BUCKETS;
     }
 
     ft_weights.assign(static_cast<size_t>(num_buckets) * base_dim * h1, 0);
     ft_bias.fill(0);
-    for (auto& row : l1_weights) row.fill(0);
-    l1_bias.fill(0);
-    for (auto& row : l2_weights_hidden) row.fill(0);
-    l2_bias_hidden.fill(0);
-    l2_weights.fill(0);
-    l2_bias = 0;
+    heads.assign(static_cast<size_t>(num_out_buckets), OutputHead{});
     loaded = false;
+}
+
+// ============================================================================
+// SHOGINN5 (Endgame-Sharpened HalfKP + 8 Phase Heads) Feature Indexing
+// ============================================================================
+
+int NnueNetwork::v5_phase_bucket(const Position& pos) {
+    int progress = 0;
+    for (int c_i = 0; c_i < COLOR_NB; ++c_i) {
+        const Color c = static_cast<Color>(c_i);
+        const Hand h = pos.hand(c);
+        for (int pt_i = PAWN; pt_i < PIECE_HAND_NB; ++pt_i) {
+            progress += static_cast<int>(h.count(static_cast<PieceType>(pt_i)));
+        }
+        const Bitboard promoted = pos.pieces(c, PRO_PAWN) | pos.pieces(c, PRO_LANCE)
+                                | pos.pieces(c, PRO_KNIGHT) | pos.pieces(c, PRO_SILVER)
+                                | pos.pieces(c, HORSE) | pos.pieces(c, DRAGON);
+        progress += promoted.popcount();
+    }
+    return std::clamp(progress / 3, 0, V5_OUT_BUCKETS - 1);
+}
+
+int NnueNetwork::v5_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq) {
+    const int sq_idx = static_cast<int>(orient_square(perspective, sq));
+    if (pt == KING) {
+        if (piece_color == perspective) return -1; // Own king is encoded in the 81-square bucket
+        return 22 * SQ_NB + sq_idx;                // Enemy king plane (1782..1862)
+    }
+    const int rel_color = (piece_color == perspective) ? 0 : 1;
+    const int slot = V5_PIECE_SLOT[pt];
+    return (rel_color * 11 + slot) * SQ_NB + sq_idx;
+}
+
+int NnueNetwork::v5_hand_feature(Color perspective, Color hand_color, PieceType pt, int count_1based) {
+    const int rel_color = (hand_color == perspective) ? 0 : 1;
+    const int clamped = std::clamp(count_1based, 1, HAND_MAX[pt]);
+    return V5_BOARD_FEATS + rel_color * HAND_FEATS_PER_SIDE + HAND_OFFSET[pt] + (clamped - 1);
+}
+
+int NnueNetwork::extract_v5_base_features(const Position& pos, Color perspective, int* out_buf) {
+    int n = 0;
+    for (int c_i = 0; c_i < COLOR_NB; ++c_i) {
+        const Color c = static_cast<Color>(c_i);
+        for (int pt_i = PAWN; pt_i < PIECE_TYPE_NB; ++pt_i) {
+            const PieceType pt = static_cast<PieceType>(pt_i);
+            if (pt == KING && c == perspective) continue;
+            Bitboard bb = pos.pieces(c, pt);
+            while (bb.any()) {
+                out_buf[n++] = v5_board_feature(perspective, c, pt, bb.pop_lsb());
+            }
+        }
+        const Hand h = pos.hand(c);
+        for (int pt_i = PAWN; pt_i < PIECE_HAND_NB; ++pt_i) {
+            const PieceType pt = static_cast<PieceType>(pt_i);
+            const int cnt = std::min<int>(static_cast<int>(h.count(pt)), HAND_MAX[pt]);
+            for (int k = 1; k <= cnt; ++k) {
+                out_buf[n++] = v5_hand_feature(perspective, c, pt, k);
+            }
+        }
+    }
+    return n;
+}
+
+int NnueNetwork::extract_v5_features(const Position& pos, Color perspective, int* out_buf) {
+    const int n = extract_v5_base_features(pos, perspective, out_buf);
+    const int offset = hkp_king_bucket(perspective, pos.king_square(perspective)) * V5_BASE_DIM;
+    for (int i = 0; i < n; ++i) {
+        out_buf[i] += offset;
+    }
+    return n;
 }
 
 // ============================================================================
@@ -298,12 +391,12 @@ int NnueNetwork::extract_v3_features(const Position& pos, Color perspective, int
 }
 
 // ============================================================================
-// Binary Serialization (SHOGINN3 + SHOGINN4)
+// Binary Serialization (SHOGINN3 + SHOGINN4 + SHOGINN5)
 // ============================================================================
 
 bool NnueNetwork::save(const std::string& path) const {
     std::ofstream ofs(path, std::ios::binary);
-    if (!ofs) return false;
+    if (!ofs || heads.empty()) return false;
 
     if (version == 3) {
         const uint32_t ver = 3;
@@ -311,6 +404,7 @@ bool NnueNetwork::save(const std::string& path) const {
         const uint32_t bdim = V3_BASE_DIM;
         const uint32_t w_h1 = V3_H1;
         const uint32_t w_h2 = H2;
+        const OutputHead& hd = heads[0];
 
         ofs.write(NNUE_MAGIC_V3, sizeof(NNUE_MAGIC_V3));
         ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
@@ -324,52 +418,98 @@ bool NnueNetwork::save(const std::string& path) const {
         ofs.write(reinterpret_cast<const char*>(ft_bias.data()),
                   static_cast<std::streamsize>(V3_H1 * sizeof(int16_t)));
         for (int i = 0; i < H2; ++i) {
-            ofs.write(reinterpret_cast<const char*>(l1_weights[i].data()),
+            ofs.write(reinterpret_cast<const char*>(hd.l1_weights[i].data()),
                       static_cast<std::streamsize>(2 * V3_H1 * sizeof(int8_t)));
         }
-        ofs.write(reinterpret_cast<const char*>(l1_bias.data()),
+        ofs.write(reinterpret_cast<const char*>(hd.l1_bias.data()),
                   static_cast<std::streamsize>(H2 * sizeof(int32_t)));
-        ofs.write(reinterpret_cast<const char*>(l2_weights.data()),
+        ofs.write(reinterpret_cast<const char*>(hd.l2_weights.data()),
                   static_cast<std::streamsize>(H2 * sizeof(int16_t)));
-        ofs.write(reinterpret_cast<const char*>(&l2_bias), sizeof(l2_bias));
+        ofs.write(reinterpret_cast<const char*>(&hd.l2_bias), sizeof(hd.l2_bias));
         return ofs.good();
     }
 
-    // SHOGINN4 (HalfKP 256x2 -> 32 -> 32 -> 1)
-    const uint32_t ver = 4;
-    const uint32_t buckets = V4_BUCKETS;
-    const uint32_t bdim = V4_BASE_DIM;
-    const uint32_t w_h1 = V4_H1;
+    if (version == 4) {
+        // SHOGINN4 (HalfKP 256x2 -> 32 -> 32 -> 1)
+        const uint32_t ver = 4;
+        const uint32_t buckets = V4_BUCKETS;
+        const uint32_t bdim = V4_BASE_DIM;
+        const uint32_t w_h1 = V4_H1;
+        const uint32_t w_h2 = H2;
+        const uint32_t w_h3 = H3;
+        const OutputHead& hd = heads[0];
+
+        ofs.write(NNUE_MAGIC_V4, sizeof(NNUE_MAGIC_V4));
+        ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+        ofs.write(reinterpret_cast<const char*>(&buckets), sizeof(buckets));
+        ofs.write(reinterpret_cast<const char*>(&bdim), sizeof(bdim));
+        ofs.write(reinterpret_cast<const char*>(&w_h1), sizeof(w_h1));
+        ofs.write(reinterpret_cast<const char*>(&w_h2), sizeof(w_h2));
+        ofs.write(reinterpret_cast<const char*>(&w_h3), sizeof(w_h3));
+
+        ofs.write(reinterpret_cast<const char*>(ft_weights.data()),
+                  static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
+        ofs.write(reinterpret_cast<const char*>(ft_bias.data()),
+                  static_cast<std::streamsize>(V4_H1 * sizeof(int16_t)));
+        for (int i = 0; i < H2; ++i) {
+            ofs.write(reinterpret_cast<const char*>(hd.l1_weights[i].data()),
+                      static_cast<std::streamsize>(2 * V4_H1 * sizeof(int8_t)));
+        }
+        ofs.write(reinterpret_cast<const char*>(hd.l1_bias.data()),
+                  static_cast<std::streamsize>(H2 * sizeof(int32_t)));
+        for (int i = 0; i < H3; ++i) {
+            ofs.write(reinterpret_cast<const char*>(hd.l2_weights_hidden[i].data()),
+                      static_cast<std::streamsize>(H2 * sizeof(int8_t)));
+        }
+        ofs.write(reinterpret_cast<const char*>(hd.l2_bias_hidden.data()),
+                  static_cast<std::streamsize>(H3 * sizeof(int32_t)));
+        ofs.write(reinterpret_cast<const char*>(hd.l2_weights.data()),
+                  static_cast<std::streamsize>(H3 * sizeof(int16_t)));
+        ofs.write(reinterpret_cast<const char*>(&hd.l2_bias), sizeof(hd.l2_bias));
+        return ofs.good();
+    }
+
+    // SHOGINN5 (HalfKP 512x2 + separated Gold/Tokin + 8 phase output heads)
+    if (heads.size() != V5_OUT_BUCKETS) return false;
+    const uint32_t ver = 5;
+    const uint32_t buckets = V5_BUCKETS;
+    const uint32_t bdim = V5_BASE_DIM;
+    const uint32_t w_h1 = V5_H1;
     const uint32_t w_h2 = H2;
     const uint32_t w_h3 = H3;
+    const uint32_t out_b = V5_OUT_BUCKETS;
 
-    ofs.write(NNUE_MAGIC_V4, sizeof(NNUE_MAGIC_V4));
+    ofs.write(NNUE_MAGIC_V5, sizeof(NNUE_MAGIC_V5));
     ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
     ofs.write(reinterpret_cast<const char*>(&buckets), sizeof(buckets));
     ofs.write(reinterpret_cast<const char*>(&bdim), sizeof(bdim));
     ofs.write(reinterpret_cast<const char*>(&w_h1), sizeof(w_h1));
     ofs.write(reinterpret_cast<const char*>(&w_h2), sizeof(w_h2));
     ofs.write(reinterpret_cast<const char*>(&w_h3), sizeof(w_h3));
+    ofs.write(reinterpret_cast<const char*>(&out_b), sizeof(out_b));
 
     ofs.write(reinterpret_cast<const char*>(ft_weights.data()),
               static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
     ofs.write(reinterpret_cast<const char*>(ft_bias.data()),
-              static_cast<std::streamsize>(V4_H1 * sizeof(int16_t)));
-    for (int i = 0; i < H2; ++i) {
-        ofs.write(reinterpret_cast<const char*>(l1_weights[i].data()),
-                  static_cast<std::streamsize>(2 * V4_H1 * sizeof(int8_t)));
+              static_cast<std::streamsize>(V5_H1 * sizeof(int16_t)));
+    for (int b = 0; b < V5_OUT_BUCKETS; ++b) {
+        const OutputHead& hd = heads[static_cast<size_t>(b)];
+        for (int i = 0; i < H2; ++i) {
+            ofs.write(reinterpret_cast<const char*>(hd.l1_weights[i].data()),
+                      static_cast<std::streamsize>(2 * V5_H1 * sizeof(int8_t)));
+        }
+        ofs.write(reinterpret_cast<const char*>(hd.l1_bias.data()),
+                  static_cast<std::streamsize>(H2 * sizeof(int32_t)));
+        for (int i = 0; i < H3; ++i) {
+            ofs.write(reinterpret_cast<const char*>(hd.l2_weights_hidden[i].data()),
+                      static_cast<std::streamsize>(H2 * sizeof(int8_t)));
+        }
+        ofs.write(reinterpret_cast<const char*>(hd.l2_bias_hidden.data()),
+                  static_cast<std::streamsize>(H3 * sizeof(int32_t)));
+        ofs.write(reinterpret_cast<const char*>(hd.l2_weights.data()),
+                  static_cast<std::streamsize>(H3 * sizeof(int16_t)));
+        ofs.write(reinterpret_cast<const char*>(&hd.l2_bias), sizeof(hd.l2_bias));
     }
-    ofs.write(reinterpret_cast<const char*>(l1_bias.data()),
-              static_cast<std::streamsize>(H2 * sizeof(int32_t)));
-    for (int i = 0; i < H3; ++i) {
-        ofs.write(reinterpret_cast<const char*>(l2_weights_hidden[i].data()),
-                  static_cast<std::streamsize>(H2 * sizeof(int8_t)));
-    }
-    ofs.write(reinterpret_cast<const char*>(l2_bias_hidden.data()),
-              static_cast<std::streamsize>(H3 * sizeof(int32_t)));
-    ofs.write(reinterpret_cast<const char*>(l2_weights.data()),
-              static_cast<std::streamsize>(H3 * sizeof(int16_t)));
-    ofs.write(reinterpret_cast<const char*>(&l2_bias), sizeof(l2_bias));
     return ofs.good();
 }
 
@@ -395,22 +535,23 @@ bool NnueNetwork::load(const std::string& path) {
         }
 
         init_zero(3);
+        OutputHead& hd = heads[0];
         ifs.read(reinterpret_cast<char*>(ft_weights.data()),
                  static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
         ifs.read(reinterpret_cast<char*>(ft_bias.data()),
                  static_cast<std::streamsize>(V3_H1 * sizeof(int16_t)));
         for (int i = 0; i < H2; ++i) {
-            ifs.read(reinterpret_cast<char*>(l1_weights[i].data()),
+            ifs.read(reinterpret_cast<char*>(hd.l1_weights[i].data()),
                      static_cast<std::streamsize>(2 * V3_H1 * sizeof(int8_t)));
         }
-        ifs.read(reinterpret_cast<char*>(l1_bias.data()),
+        ifs.read(reinterpret_cast<char*>(hd.l1_bias.data()),
                  static_cast<std::streamsize>(H2 * sizeof(int32_t)));
-        ifs.read(reinterpret_cast<char*>(l2_weights.data()),
+        ifs.read(reinterpret_cast<char*>(hd.l2_weights.data()),
                  static_cast<std::streamsize>(H2 * sizeof(int16_t)));
-        ifs.read(reinterpret_cast<char*>(&l2_bias), sizeof(l2_bias));
+        ifs.read(reinterpret_cast<char*>(&hd.l2_bias), sizeof(hd.l2_bias));
 
         if (!ifs) {
-            init_zero(4);
+            init_zero(5);
             return false;
         }
         loaded = true;
@@ -432,28 +573,76 @@ bool NnueNetwork::load(const std::string& path) {
         }
 
         init_zero(4);
+        OutputHead& hd = heads[0];
         ifs.read(reinterpret_cast<char*>(ft_weights.data()),
                  static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
         ifs.read(reinterpret_cast<char*>(ft_bias.data()),
                  static_cast<std::streamsize>(V4_H1 * sizeof(int16_t)));
         for (int i = 0; i < H2; ++i) {
-            ifs.read(reinterpret_cast<char*>(l1_weights[i].data()),
+            ifs.read(reinterpret_cast<char*>(hd.l1_weights[i].data()),
                      static_cast<std::streamsize>(2 * V4_H1 * sizeof(int8_t)));
         }
-        ifs.read(reinterpret_cast<char*>(l1_bias.data()),
+        ifs.read(reinterpret_cast<char*>(hd.l1_bias.data()),
                  static_cast<std::streamsize>(H2 * sizeof(int32_t)));
         for (int i = 0; i < H3; ++i) {
-            ifs.read(reinterpret_cast<char*>(l2_weights_hidden[i].data()),
+            ifs.read(reinterpret_cast<char*>(hd.l2_weights_hidden[i].data()),
                      static_cast<std::streamsize>(H2 * sizeof(int8_t)));
         }
-        ifs.read(reinterpret_cast<char*>(l2_bias_hidden.data()),
+        ifs.read(reinterpret_cast<char*>(hd.l2_bias_hidden.data()),
                  static_cast<std::streamsize>(H3 * sizeof(int32_t)));
-        ifs.read(reinterpret_cast<char*>(l2_weights.data()),
+        ifs.read(reinterpret_cast<char*>(hd.l2_weights.data()),
                  static_cast<std::streamsize>(H3 * sizeof(int16_t)));
-        ifs.read(reinterpret_cast<char*>(&l2_bias), sizeof(l2_bias));
+        ifs.read(reinterpret_cast<char*>(&hd.l2_bias), sizeof(hd.l2_bias));
 
         if (!ifs) {
-            init_zero(4);
+            init_zero(5);
+            return false;
+        }
+        loaded = true;
+        return true;
+    }
+
+    if (std::memcmp(magic, NNUE_MAGIC_V5, sizeof(magic)) == 0) {
+        uint32_t ver = 0, buckets = 0, bdim = 0, r_h1 = 0, r_h2 = 0, r_h3 = 0, out_b = 0;
+        ifs.read(reinterpret_cast<char*>(&ver), sizeof(ver));
+        ifs.read(reinterpret_cast<char*>(&buckets), sizeof(buckets));
+        ifs.read(reinterpret_cast<char*>(&bdim), sizeof(bdim));
+        ifs.read(reinterpret_cast<char*>(&r_h1), sizeof(r_h1));
+        ifs.read(reinterpret_cast<char*>(&r_h2), sizeof(r_h2));
+        ifs.read(reinterpret_cast<char*>(&r_h3), sizeof(r_h3));
+        ifs.read(reinterpret_cast<char*>(&out_b), sizeof(out_b));
+
+        if (!ifs || ver != 5 || buckets != V5_BUCKETS || bdim != V5_BASE_DIM
+            || r_h1 != V5_H1 || r_h2 != H2 || r_h3 != H3 || out_b != V5_OUT_BUCKETS) {
+            return false;
+        }
+
+        init_zero(5);
+        ifs.read(reinterpret_cast<char*>(ft_weights.data()),
+                 static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
+        ifs.read(reinterpret_cast<char*>(ft_bias.data()),
+                 static_cast<std::streamsize>(V5_H1 * sizeof(int16_t)));
+        for (int b = 0; b < V5_OUT_BUCKETS; ++b) {
+            OutputHead& hd = heads[static_cast<size_t>(b)];
+            for (int i = 0; i < H2; ++i) {
+                ifs.read(reinterpret_cast<char*>(hd.l1_weights[i].data()),
+                         static_cast<std::streamsize>(2 * V5_H1 * sizeof(int8_t)));
+            }
+            ifs.read(reinterpret_cast<char*>(hd.l1_bias.data()),
+                     static_cast<std::streamsize>(H2 * sizeof(int32_t)));
+            for (int i = 0; i < H3; ++i) {
+                ifs.read(reinterpret_cast<char*>(hd.l2_weights_hidden[i].data()),
+                         static_cast<std::streamsize>(H2 * sizeof(int8_t)));
+            }
+            ifs.read(reinterpret_cast<char*>(hd.l2_bias_hidden.data()),
+                     static_cast<std::streamsize>(H3 * sizeof(int32_t)));
+            ifs.read(reinterpret_cast<char*>(hd.l2_weights.data()),
+                     static_cast<std::streamsize>(H3 * sizeof(int16_t)));
+            ifs.read(reinterpret_cast<char*>(&hd.l2_bias), sizeof(hd.l2_bias));
+        }
+
+        if (!ifs) {
+            init_zero(5);
             return false;
         }
         loaded = true;
@@ -467,7 +656,7 @@ bool NnueNetwork::load(const std::string& path) {
 // NnueEvaluator (Incremental AVX2 / AVX-VNNI Inference)
 // ============================================================================
 
-NnueEvaluator::NnueEvaluator() : net_(std::make_shared<NnueNetwork>(4)), stack_(STACK_SIZE) {}
+NnueEvaluator::NnueEvaluator() : net_(std::make_shared<NnueNetwork>(5)), stack_(STACK_SIZE) {}
 
 NnueEvaluator::NnueEvaluator(std::shared_ptr<const NnueNetwork> shared_net)
     : net_(std::move(shared_net)), stack_(STACK_SIZE) {}
@@ -478,7 +667,7 @@ std::unique_ptr<IEvaluator> NnueEvaluator::clone() const {
 
 bool NnueEvaluator::load_weights(const std::string& path) {
     top_ = -1;
-    auto fresh = std::make_shared<NnueNetwork>(4);
+    auto fresh = std::make_shared<NnueNetwork>(5);
     const bool ok = fresh->load(path);
     net_ = std::move(fresh);
     return ok;
@@ -508,7 +697,10 @@ void NnueEvaluator::refresh_perspective(const Position& pos, Color persp, Accumu
     int n = 0;
     std::memcpy(acc.v[persp].data(), net_->ft_bias.data(), static_cast<size_t>(net_->h1) * sizeof(int16_t));
 
-    if (net_->version == 4) {
+    if (net_->version == 5) {
+        acc.bucket[persp] = NnueNetwork::hkp_king_bucket(persp, pos.king_square(persp));
+        n = NnueNetwork::extract_v5_features(pos, persp, feats);
+    } else if (net_->version == 4) {
         acc.bucket[persp] = NnueNetwork::hkp_king_bucket(persp, pos.king_square(persp));
         n = NnueNetwork::extract_hkp_features(pos, persp, feats);
     } else {
@@ -548,17 +740,17 @@ void NnueEvaluator::on_do_move(const Position& pos, Move m) {
     // Lazy accumulator push: zero AVX work until evaluate() is actually called on this node!
     Accumulator& cur = stack_[top_ + 1];
     const Color us = ~pos.side_to_move();
-    const bool is_v4 = (net_->version == 4);
+    const bool is_hkp = (net_->version >= 4);
 
     cur.piece_key = piece_only_key(pos);
     cur.computed[BLACK] = false;
     cur.computed[WHITE] = false;
     cur.dirty_move = m;
     cur.dirty_us = us;
-    cur.bucket[BLACK] = is_v4
+    cur.bucket[BLACK] = is_hkp
                             ? NnueNetwork::hkp_king_bucket(BLACK, pos.king_square(BLACK))
                             : NnueNetwork::v3_king_bucket(BLACK, pos.king_square(BLACK));
-    cur.bucket[WHITE] = is_v4
+    cur.bucket[WHITE] = is_hkp
                             ? NnueNetwork::hkp_king_bucket(WHITE, pos.king_square(WHITE))
                             : NnueNetwork::v3_king_bucket(WHITE, pos.king_square(WHITE));
 
@@ -581,7 +773,7 @@ void NnueEvaluator::on_do_move(const Position& pos, Move m) {
 
 void NnueEvaluator::apply_dirty_move(const Accumulator& prev, Accumulator& cur, Color persp) const {
     const int width = net_->h1;
-    const bool is_v4 = (net_->version == 4);
+    const uint32_t ver = net_->version;
     const int b = cur.bucket[persp];
     const Move m = cur.dirty_move;
     const Color us = cur.dirty_us;
@@ -594,14 +786,21 @@ void NnueEvaluator::apply_dirty_move(const Accumulator& prev, Accumulator& cur, 
         return ft + static_cast<size_t>(feat_idx) * width;
     };
     auto board_feat = [&](Color c, PieceType pt, Square sq) -> int {
-        if (is_v4) {
+        if (ver == 5) {
+            const int bf = NnueNetwork::v5_board_feature(persp, c, pt, sq);
+            return (bf >= 0) ? NnueNetwork::v5_feature(b, bf) : -1;
+        }
+        if (ver == 4) {
             const int bf = NnueNetwork::hkp_board_feature(persp, c, pt, sq);
             return (bf >= 0) ? NnueNetwork::hkp_feature(b, bf) : -1;
         }
         return NnueNetwork::v3_feature(b, NnueNetwork::v3_board_feature(persp, c, pt, sq));
     };
     auto hand_feat = [&](Color c, PieceType pt, int cnt) -> int {
-        if (is_v4) {
+        if (ver == 5) {
+            return NnueNetwork::v5_feature(b, NnueNetwork::v5_hand_feature(persp, c, pt, cnt));
+        }
+        if (ver == 4) {
             return NnueNetwork::hkp_feature(b, NnueNetwork::hkp_hand_feature(persp, c, pt, cnt));
         }
         return NnueNetwork::v3_feature(b, NnueNetwork::v3_hand_feature(persp, c, pt, cnt));
@@ -686,7 +885,7 @@ void NnueEvaluator::on_undo_move(const Position& /*pos*/, Move /*m*/) {
     }
 }
 
-Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm) const {
+Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm, int phase_bucket) const {
     const int width = net_->h1;
     alignas(32) uint8_t h1_u8[2 * NnueNetwork::H1_MAX];
 
@@ -717,19 +916,24 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm)
     }
 #endif
 
-    int32_t out_sum = net_->l2_bias;
-    if (net_->version == 4) {
-        // SHOGINN4: 512 -> 32 -> 32 -> 1 (4-row unrolled AVX2/VNNI matmul)
+    const int hidx = (net_->version == 5)
+                         ? std::clamp(phase_bucket, 0, NnueNetwork::V5_OUT_BUCKETS - 1)
+                         : 0;
+    const NnueNetwork::OutputHead& hd = net_->heads[static_cast<size_t>(hidx)];
+    int32_t out_sum = hd.l2_bias;
+
+    if (net_->version == 5) {
+        // SHOGINN5: 1024 -> 32 -> 32 -> 1 on phase-selected head
         alignas(32) uint8_t h2_u8[NnueNetwork::H2];
         for (int j = 0; j < NnueNetwork::H2; j += 4) {
             int32_t sums[4];
-            matvec4_u8_i8<2 * NnueNetwork::V4_H1>(
+            matvec4_u8_i8<2 * NnueNetwork::V5_H1>(
                 h1_u8,
-                net_->l1_weights[j].data(), net_->l1_weights[j + 1].data(),
-                net_->l1_weights[j + 2].data(), net_->l1_weights[j + 3].data(),
+                hd.l1_weights[j].data(), hd.l1_weights[j + 1].data(),
+                hd.l1_weights[j + 2].data(), hd.l1_weights[j + 3].data(),
                 sums);
             for (int r = 0; r < 4; ++r) {
-                const int32_t s = net_->l1_bias[j + r] + sums[r];
+                const int32_t s = hd.l1_bias[j + r] + sums[r];
                 h2_u8[j + r] = static_cast<uint8_t>(std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA));
             }
         }
@@ -737,13 +941,41 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm)
             int32_t sums[4];
             matvec4_u8_i8<NnueNetwork::H2>(
                 h2_u8,
-                net_->l2_weights_hidden[k].data(), net_->l2_weights_hidden[k + 1].data(),
-                net_->l2_weights_hidden[k + 2].data(), net_->l2_weights_hidden[k + 3].data(),
+                hd.l2_weights_hidden[k].data(), hd.l2_weights_hidden[k + 1].data(),
+                hd.l2_weights_hidden[k + 2].data(), hd.l2_weights_hidden[k + 3].data(),
                 sums);
             for (int r = 0; r < 4; ++r) {
-                const int32_t s = net_->l2_bias_hidden[k + r] + sums[r];
+                const int32_t s = hd.l2_bias_hidden[k + r] + sums[r];
                 const int32_t act = std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA);
-                out_sum += act * static_cast<int32_t>(net_->l2_weights[k + r]);
+                out_sum += act * static_cast<int32_t>(hd.l2_weights[k + r]);
+            }
+        }
+    } else if (net_->version == 4) {
+        // SHOGINN4: 512 -> 32 -> 32 -> 1 (4-row unrolled AVX2/VNNI matmul)
+        alignas(32) uint8_t h2_u8[NnueNetwork::H2];
+        for (int j = 0; j < NnueNetwork::H2; j += 4) {
+            int32_t sums[4];
+            matvec4_u8_i8<2 * NnueNetwork::V4_H1>(
+                h1_u8,
+                hd.l1_weights[j].data(), hd.l1_weights[j + 1].data(),
+                hd.l1_weights[j + 2].data(), hd.l1_weights[j + 3].data(),
+                sums);
+            for (int r = 0; r < 4; ++r) {
+                const int32_t s = hd.l1_bias[j + r] + sums[r];
+                h2_u8[j + r] = static_cast<uint8_t>(std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA));
+            }
+        }
+        for (int k = 0; k < NnueNetwork::H3; k += 4) {
+            int32_t sums[4];
+            matvec4_u8_i8<NnueNetwork::H2>(
+                h2_u8,
+                hd.l2_weights_hidden[k].data(), hd.l2_weights_hidden[k + 1].data(),
+                hd.l2_weights_hidden[k + 2].data(), hd.l2_weights_hidden[k + 3].data(),
+                sums);
+            for (int r = 0; r < 4; ++r) {
+                const int32_t s = hd.l2_bias_hidden[k + r] + sums[r];
+                const int32_t act = std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA);
+                out_sum += act * static_cast<int32_t>(hd.l2_weights[k + r]);
             }
         }
     } else {
@@ -752,13 +984,13 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm)
             int32_t sums[4];
             matvec4_u8_i8<2 * NnueNetwork::V3_H1>(
                 h1_u8,
-                net_->l1_weights[j].data(), net_->l1_weights[j + 1].data(),
-                net_->l1_weights[j + 2].data(), net_->l1_weights[j + 3].data(),
+                hd.l1_weights[j].data(), hd.l1_weights[j + 1].data(),
+                hd.l1_weights[j + 2].data(), hd.l1_weights[j + 3].data(),
                 sums);
             for (int r = 0; r < 4; ++r) {
-                const int32_t s = net_->l1_bias[j + r] + sums[r];
+                const int32_t s = hd.l1_bias[j + r] + sums[r];
                 const int32_t act = std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA);
-                out_sum += act * static_cast<int32_t>(net_->l2_weights[j + r]);
+                out_sum += act * static_cast<int32_t>(hd.l2_weights[j + r]);
             }
         }
     }
@@ -784,32 +1016,35 @@ Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
         h1_u8[width + i] = static_cast<uint8_t>(std::clamp<int16_t>(acc.v[~stm][i], 0, NnueNetwork::QA));
     }
 
-    int32_t out_sum = net_->l2_bias;
-    if (net_->version == 4) {
+    const int hidx = (net_->version == 5) ? NnueNetwork::v5_phase_bucket(pos) : 0;
+    const NnueNetwork::OutputHead& hd = net_->heads[static_cast<size_t>(hidx)];
+    int32_t out_sum = hd.l2_bias;
+
+    if (net_->version >= 4) {
         uint8_t h2_u8[NnueNetwork::H2];
         for (int j = 0; j < NnueNetwork::H2; ++j) {
-            int32_t sum = net_->l1_bias[j];
+            int32_t sum = hd.l1_bias[j];
             for (int i = 0; i < 2 * width; ++i) {
-                sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(net_->l1_weights[j][i]);
+                sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(hd.l1_weights[j][i]);
             }
             h2_u8[j] = static_cast<uint8_t>(std::clamp<int32_t>(sum >> 6, 0, NnueNetwork::QA));
         }
         for (int k = 0; k < NnueNetwork::H3; ++k) {
-            int32_t sum = net_->l2_bias_hidden[k];
+            int32_t sum = hd.l2_bias_hidden[k];
             for (int j = 0; j < NnueNetwork::H2; ++j) {
-                sum += static_cast<int32_t>(h2_u8[j]) * static_cast<int32_t>(net_->l2_weights_hidden[k][j]);
+                sum += static_cast<int32_t>(h2_u8[j]) * static_cast<int32_t>(hd.l2_weights_hidden[k][j]);
             }
             const int32_t act = std::clamp<int32_t>(sum >> 6, 0, NnueNetwork::QA);
-            out_sum += act * static_cast<int32_t>(net_->l2_weights[k]);
+            out_sum += act * static_cast<int32_t>(hd.l2_weights[k]);
         }
     } else {
         for (int j = 0; j < NnueNetwork::H2; ++j) {
-            int32_t sum = net_->l1_bias[j];
+            int32_t sum = hd.l1_bias[j];
             for (int i = 0; i < 2 * width; ++i) {
-                sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(net_->l1_weights[j][i]);
+                sum += static_cast<int32_t>(h1_u8[i]) * static_cast<int32_t>(hd.l1_weights[j][i]);
             }
             const int32_t act = std::clamp<int32_t>(sum >> 6, 0, NnueNetwork::QA);
-            out_sum += act * static_cast<int32_t>(net_->l2_weights[j]);
+            out_sum += act * static_cast<int32_t>(hd.l2_weights[j]);
         }
     }
 
@@ -825,14 +1060,15 @@ Score NnueEvaluator::evaluate(const Position& pos) const {
         return mat;
     }
 
+    const int phase_b = (net_->version == 5) ? NnueNetwork::v5_phase_bucket(pos) : 0;
     Score residual = 0;
     if (top_ >= 0 && stack_[top_].piece_key == piece_only_key(pos)) {
         ensure_computed(pos);
-        residual = forward_from_accumulator(stack_[top_], pos.side_to_move());
+        residual = forward_from_accumulator(stack_[top_], pos.side_to_move(), phase_b);
     } else {
         Accumulator tmp;
         refresh_accumulator(pos, tmp);
-        residual = forward_from_accumulator(tmp, pos.side_to_move());
+        residual = forward_from_accumulator(tmp, pos.side_to_move(), phase_b);
     }
     return mat + residual;
 }

@@ -24,14 +24,15 @@ namespace shogi {
 
 namespace {
 
-constexpr int BASE_DIM = NnueNetwork::V4_BASE_DIM;   // 1615
+constexpr int BASE_DIM = NnueNetwork::V5_BASE_DIM;     // 1939 (separated Gold / Tokin / +LNS)
 constexpr int NUM_REGIONS = 9;                       // 3x3 king grid
-constexpr int REGION_DIM = NUM_REGIONS * BASE_DIM;   // 14535
-constexpr int NUM_BUCKETS = NnueNetwork::V4_BUCKETS; // 81 exact king squares
-constexpr int HKP_DIM = NnueNetwork::V4_INPUT_DIM;   // 130815
-constexpr int H1 = NnueNetwork::V4_H1;               // 256
+constexpr int REGION_DIM = NUM_REGIONS * BASE_DIM;   // 17451
+constexpr int NUM_BUCKETS = NnueNetwork::V5_BUCKETS; // 81 exact king squares
+constexpr int HKP_DIM = NnueNetwork::V5_INPUT_DIM;   // 157059
+constexpr int H1 = NnueNetwork::V5_H1;               // 512
 constexpr int H2 = NnueNetwork::H2;                  // 32
 constexpr int H3 = NnueNetwork::H3;                  // 32
+constexpr int OUT_BUCKETS = NnueNetwork::V5_OUT_BUCKETS; // 8 phase-specialized output heads
 constexpr float SCALE = NnueNetwork::OUTPUT_SCALE;
 constexpr float SIGMOID_K = 600.0f;
 
@@ -128,6 +129,7 @@ struct SampleMeta {
     uint8_t ksq_us = 0;
     uint8_t ksq_them = 0;
     uint16_t ply = 1;
+    uint8_t phase_bucket = 0;
     float mat_cp = 0.0f;
     float score_cp = 0.0f;
     float result = 0.5f;
@@ -138,10 +140,7 @@ struct Dataset {
     std::vector<uint16_t> feat_pool;
 };
 
-// Small dense tensors (1.7 MB total per thread)
-struct SmallTensors {
-    std::vector<float> w_global; // BASE_DIM * H1 (1615 * 256 = 413,440 floats)
-    std::array<float, H1> b1{};
+struct HeadTensors {
     std::array<std::array<float, 2 * H1>, H2> w2{};
     std::array<float, H2> b2{};
     std::array<std::array<float, H2>, H3> w3{};
@@ -149,17 +148,28 @@ struct SmallTensors {
     std::array<float, H3> w4{};
     float b4 = 0.0f;
 
-    SmallTensors() : w_global(static_cast<size_t>(BASE_DIM) * H1, 0.0f) {}
-
     void zero() {
-        std::fill(w_global.begin(), w_global.end(), 0.0f);
-        b1.fill(0.0f);
         for (auto& r : w2) r.fill(0.0f);
         b2.fill(0.0f);
         for (auto& r : w3) r.fill(0.0f);
         b3.fill(0.0f);
         w4.fill(0.0f);
         b4 = 0.0f;
+    }
+};
+
+// Small dense tensors (~5.1 MB total per thread)
+struct SmallTensors {
+    std::vector<float> w_global; // BASE_DIM * H1 (1939 * 512)
+    std::array<float, H1> b1{};
+    std::array<HeadTensors, OUT_BUCKETS> heads{};
+
+    SmallTensors() : w_global(static_cast<size_t>(BASE_DIM) * H1, 0.0f) {}
+
+    void zero() {
+        std::fill(w_global.begin(), w_global.end(), 0.0f);
+        b1.fill(0.0f);
+        for (auto& h : heads) h.zero();
     }
 };
 
@@ -268,11 +278,13 @@ float forward_backward_sample(const Dataset& ds,
         h1[H1 + i] = std::clamp(a_th[i], 0.0f, 1.0f);
     }
 
-    // L1: 512 -> 32
+    const HeadTensors& hd = w.sm.heads[s.phase_bucket];
+
+    // L1: 1024 -> 32 (phase-specialized head)
     std::array<float, H2> z2;
     std::array<float, H2> h2;
     for (int j = 0; j < H2; ++j) {
-        const float sum = w.sm.b2[j] + dot_f32_512(w.sm.w2[j].data(), h1.data());
+        const float sum = hd.b2[j] + dot_f32_512(hd.w2[j].data(), h1.data());
         z2[j] = sum;
         h2[j] = std::clamp(sum, 0.0f, 1.0f);
     }
@@ -280,20 +292,22 @@ float forward_backward_sample(const Dataset& ds,
     // L2: 32 -> 32
     std::array<float, H3> z3;
     std::array<float, H3> h3;
-    float out = w.sm.b4;
+    float out = hd.b4;
     for (int k = 0; k < H3; ++k) {
-        float sum = w.sm.b3[k];
-        const float* row = w.sm.w3[k].data();
+        float sum = hd.b3[k];
+        const float* row = hd.w3[k].data();
         for (int j = 0; j < H2; ++j) sum += row[j] * h2[j];
         z3[k] = sum;
         h3[k] = std::clamp(sum, 0.0f, 1.0f);
-        out += w.sm.w4[k] * h3[k];
+        out += hd.w4[k] * h3[k];
     }
 
+    // Phase-adaptive WDL blend: trust search eval in opening, blend more real game outcome in deep endgame
+    const float eff_lambda = std::min(0.35f, result_lambda + 0.025f * static_cast<float>(s.phase_bucket));
     const float pred_cp = s.mat_cp + out * SCALE;
     const float pred_prob = sigmoid(pred_cp / SIGMOID_K);
     const float score_prob = sigmoid(s.score_cp / SIGMOID_K);
-    const float target_prob = (1.0f - result_lambda) * score_prob + result_lambda * s.result;
+    const float target_prob = (1.0f - eff_lambda) * score_prob + eff_lambda * s.result;
     const float diff = pred_prob - target_prob;
     const float loss = diff * diff;
 
@@ -302,18 +316,19 @@ float forward_backward_sample(const Dataset& ds,
     }
 
     if (sm_grad != nullptr) {
+        HeadTensors& ghd = sm_grad->heads[s.phase_bucket];
         const float d_out = 2.0f * diff * pred_prob * (1.0f - pred_prob) * (SCALE / SIGMOID_K) * sample_weight;
-        sm_grad->b4 += d_out;
+        ghd.b4 += d_out;
 
         // Backprop L3 -> L2 (32 -> 32)
         std::array<float, H2> d_h2{};
         for (int k = 0; k < H3; ++k) {
-            sm_grad->w4[k] += d_out * h3[k];
+            ghd.w4[k] += d_out * h3[k];
             if (z3[k] > 0.0f && z3[k] < 1.0f) {
-                const float dz3 = d_out * w.sm.w4[k];
-                sm_grad->b3[k] += dz3;
-                float* gw3 = sm_grad->w3[k].data();
-                const float* w3row = w.sm.w3[k].data();
+                const float dz3 = d_out * hd.w4[k];
+                ghd.b3[k] += dz3;
+                float* gw3 = ghd.w3[k].data();
+                const float* w3row = hd.w3[k].data();
                 for (int j = 0; j < H2; ++j) {
                     gw3[j] += dz3 * h2[j];
                     d_h2[j] += dz3 * w3row[j];
@@ -321,13 +336,13 @@ float forward_backward_sample(const Dataset& ds,
             }
         }
 
-        // Backprop L1 (32 -> 512)
+        // Backprop L1 (32 -> 1024)
         alignas(32) std::array<float, 2 * H1> d_h1{};
         for (int j = 0; j < H2; ++j) {
             if (z2[j] > 0.0f && z2[j] < 1.0f) {
                 const float dz2 = d_h2[j];
-                sm_grad->b2[j] += dz2;
-                fmadd_row_512(sm_grad->w2[j].data(), d_h1.data(), w.sm.w2[j].data(), h1.data(), dz2);
+                ghd.b2[j] += dz2;
+                fmadd_row_512(ghd.w2[j].data(), d_h1.data(), hd.w2[j].data(), h1.data(), dz2);
             }
         }
 
@@ -382,6 +397,7 @@ bool load_dataset(const std::string& path, Dataset& ds) {
 
         SampleMeta s;
         s.ply = static_cast<uint16_t>(std::clamp(pos.game_ply(), 1, 65535));
+        s.phase_bucket = static_cast<uint8_t>(NnueNetwork::v5_phase_bucket(pos));
         s.mat_cp = static_cast<float>(mat_eval.evaluate(pos));
         s.score_cp = score_cp;
         s.result = result;
@@ -391,12 +407,12 @@ bool load_dataset(const std::string& path, Dataset& ds) {
         s.ksq_them = static_cast<uint8_t>(NnueNetwork::hkp_king_bucket(~us, pos.king_square(~us)));
 
         s.us_off = static_cast<uint32_t>(ds.feat_pool.size());
-        const int n_us = NnueNetwork::extract_hkp_base_features(pos, us, tmp_feats);
+        const int n_us = NnueNetwork::extract_v5_base_features(pos, us, tmp_feats);
         s.us_len = static_cast<uint8_t>(n_us);
         for (int i = 0; i < n_us; ++i) ds.feat_pool.push_back(static_cast<uint16_t>(tmp_feats[i]));
 
         s.them_off = static_cast<uint32_t>(ds.feat_pool.size());
-        const int n_th = NnueNetwork::extract_hkp_base_features(pos, ~us, tmp_feats);
+        const int n_th = NnueNetwork::extract_v5_base_features(pos, ~us, tmp_feats);
         s.them_len = static_cast<uint8_t>(n_th);
         for (int i = 0; i < n_th; ++i) ds.feat_pool.push_back(static_cast<uint16_t>(tmp_feats[i]));
 
@@ -439,20 +455,21 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         w.sm.b1.fill(0.05f);
 
         std::normal_distribution<float> d2(0.0f, std::sqrt(1.0f / static_cast<float>(2 * H1)));
-        for (auto& row : w.sm.w2) {
-            for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
-        }
-        w.sm.b2.fill(0.05f);
-
         std::normal_distribution<float> d3(0.0f, std::sqrt(1.0f / static_cast<float>(H2)));
-        for (auto& row : w.sm.w3) {
-            for (float& x : row) x = std::clamp(d3(rng), -1.9f, 1.9f);
-        }
-        w.sm.b3.fill(0.05f);
-
         std::normal_distribution<float> d4(0.0f, 0.05f);
-        for (float& x : w.sm.w4) x = d4(rng);
-        w.sm.b4 = 0.0f;
+        for (int b = 0; b < OUT_BUCKETS; ++b) {
+            HeadTensors& hd = w.sm.heads[b];
+            for (auto& row : hd.w2) {
+                for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
+            }
+            hd.b2.fill(0.05f);
+            for (auto& row : hd.w3) {
+                for (float& x : row) x = std::clamp(d3(rng), -1.9f, 1.9f);
+            }
+            hd.b3.fill(0.05f);
+            for (float& x : hd.w4) x = d4(rng);
+            hd.b4 = 0.0f;
+        }
     }
 
     const int num_threads = std::clamp(cfg.threads, 1, 16);
@@ -488,9 +505,9 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     std::vector<size_t> order(train_n);
     std::iota(order.begin(), order.end(), 0);
 
-    std::cout << "[TrainNNUE-v4] Loaded " << total_n << " samples (train=" << train_n
+    std::cout << "[TrainNNUE-v5] Loaded " << total_n << " samples (train=" << train_n
               << ", val=" << stats.val_samples
-              << ") | HalfKP 81x1615 -> 256x2 -> 32 -> 32 -> 1 (3-Level Factorized Sparse-AdamW) | threads="
+              << ") | SHOGINN5 81x1939 -> 512x2 -> 8x(32 -> 32 -> 1) (3-Level Factorized Sparse-AdamW) | threads="
               << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs
               << " | open_w=" << cfg.opening_weight << " (ply<=" << cfg.opening_ply_max << ")\n"
               << std::flush;
@@ -552,9 +569,13 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                         double lsum = 0.0;
                         for (size_t li = local0; li < local1; ++li) {
                             const size_t sidx = order[b_start + li];
-                            const float sw = (ds.samples[sidx].ply <= static_cast<uint16_t>(cfg.opening_ply_max))
-                                                 ? cfg.opening_weight
-                                                 : 1.0f;
+                            const SampleMeta& sm = ds.samples[sidx];
+                            float sw = 1.0f;
+                            if (sm.ply <= static_cast<uint16_t>(cfg.opening_ply_max)) {
+                                sw = cfg.opening_weight;
+                            } else if (sm.phase_bucket >= 4) {
+                                sw = 1.35f; // Sharpen endgame output heads
+                            }
                             lsum += forward_backward_sample(
                                 ds, sidx, w, cfg.result_lambda,
                                 &thread_sm_grads[static_cast<size_t>(t)],
@@ -699,22 +720,26 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                 for (auto& th : pool) th.join();
             }
 
-            // Reduce & dense AdamW over small tensors (1.7 MB)
+            // Reduce & dense AdamW over small tensors + 8 phase output heads
             SmallTensors& g0 = thread_sm_grads[0];
             for (int k = 1; k < num_threads; ++k) {
                 const SmallTensors& gk = thread_sm_grads[static_cast<size_t>(k)];
                 for (size_t i = 0; i < w.sm.w_global.size(); ++i) g0.w_global[i] += gk.w_global[i];
                 for (int i = 0; i < H1; ++i) g0.b1[i] += gk.b1[i];
-                for (int j = 0; j < H2; ++j) {
-                    for (int c = 0; c < 2 * H1; ++c) g0.w2[j][c] += gk.w2[j][c];
-                    g0.b2[j] += gk.b2[j];
+                for (int b = 0; b < OUT_BUCKETS; ++b) {
+                    HeadTensors& gh0 = g0.heads[b];
+                    const HeadTensors& ghk = gk.heads[b];
+                    for (int j = 0; j < H2; ++j) {
+                        for (int c = 0; c < 2 * H1; ++c) gh0.w2[j][c] += ghk.w2[j][c];
+                        gh0.b2[j] += ghk.b2[j];
+                    }
+                    for (int r = 0; r < H3; ++r) {
+                        for (int j = 0; j < H2; ++j) gh0.w3[r][j] += ghk.w3[r][j];
+                        gh0.b3[r] += ghk.b3[r];
+                        gh0.w4[r] += ghk.w4[r];
+                    }
+                    gh0.b4 += ghk.b4;
                 }
-                for (int r = 0; r < H3; ++r) {
-                    for (int j = 0; j < H2; ++j) g0.w3[r][j] += gk.w3[r][j];
-                    g0.b3[r] += gk.b3[r];
-                    g0.w4[r] += gk.w4[r];
-                }
-                g0.b4 += gk.b4;
             }
 
             adamw_step_range(w.sm.w_global.data(), adam_m.sm.w_global.data(), adam_v.sm.w_global.data(),
@@ -722,24 +747,30 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                              bc1_dense, bc2_dense, 2.0f);
             adamw_step_range(w.sm.b1.data(), adam_m.sm.b1.data(), adam_v.sm.b1.data(),
                              g0.b1.data(), H1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense, 2.0f);
-            for (int j = 0; j < H2; ++j) {
-                adamw_step_range(w.sm.w2[j].data(), adam_m.sm.w2[j].data(), adam_v.sm.w2[j].data(),
-                                 g0.w2[j].data(), 2 * H1, inv_b, cur_lr, cfg.weight_decay,
-                                 bc1_dense, bc2_dense, 1.98f);
+            for (int b = 0; b < OUT_BUCKETS; ++b) {
+                HeadTensors& wh = w.sm.heads[b];
+                HeadTensors& mh = adam_m.sm.heads[b];
+                HeadTensors& vh = adam_v.sm.heads[b];
+                const HeadTensors& gh = g0.heads[b];
+                for (int j = 0; j < H2; ++j) {
+                    adamw_step_range(wh.w2[j].data(), mh.w2[j].data(), vh.w2[j].data(),
+                                     gh.w2[j].data(), 2 * H1, inv_b, cur_lr, cfg.weight_decay,
+                                     bc1_dense, bc2_dense, 1.98f);
+                }
+                adamw_step_range(wh.b2.data(), mh.b2.data(), vh.b2.data(),
+                                 gh.b2.data(), H2, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+                for (int r = 0; r < H3; ++r) {
+                    adamw_step_range(wh.w3[r].data(), mh.w3[r].data(), vh.w3[r].data(),
+                                     gh.w3[r].data(), H2, inv_b, cur_lr, cfg.weight_decay,
+                                     bc1_dense, bc2_dense, 1.98f);
+                }
+                adamw_step_range(wh.b3.data(), mh.b3.data(), vh.b3.data(),
+                                 gh.b3.data(), H3, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+                adamw_step_range(wh.w4.data(), mh.w4.data(), vh.w4.data(),
+                                 gh.w4.data(), H3, inv_b, cur_lr, cfg.weight_decay, bc1_dense, bc2_dense, 8.0f);
+                adamw_step_range(&wh.b4, &mh.b4, &vh.b4,
+                                 &gh.b4, 1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
             }
-            adamw_step_range(w.sm.b2.data(), adam_m.sm.b2.data(), adam_v.sm.b2.data(),
-                             g0.b2.data(), H2, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
-            for (int r = 0; r < H3; ++r) {
-                adamw_step_range(w.sm.w3[r].data(), adam_m.sm.w3[r].data(), adam_v.sm.w3[r].data(),
-                                 g0.w3[r].data(), H2, inv_b, cur_lr, cfg.weight_decay,
-                                 bc1_dense, bc2_dense, 1.98f);
-            }
-            adamw_step_range(w.sm.b3.data(), adam_m.sm.b3.data(), adam_v.sm.b3.data(),
-                             g0.b3.data(), H3, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
-            adamw_step_range(w.sm.w4.data(), adam_m.sm.w4.data(), adam_v.sm.w4.data(),
-                             g0.w4.data(), H3, inv_b, cur_lr, cfg.weight_decay, bc1_dense, bc2_dense, 8.0f);
-            adamw_step_range(&w.sm.b4, &adam_m.sm.b4, &adam_v.sm.b4,
-                             &g0.b4, 1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
         }
 
         flush_lazy_decay(last_lr);
@@ -803,13 +834,13 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         w = best_w;
         stats.final_val_loss = best_val_loss;
         stats.final_val_mae_cp = best_val_mae;
-        std::cout << "[TrainNNUE-v4] Exporting best checkpoint from epoch " << best_epoch
+        std::cout << "[TrainNNUE-v5] Exporting best checkpoint from epoch " << best_epoch
                   << " (val_loss=" << std::fixed << std::setprecision(5) << best_val_loss
                   << ", val_mae=" << std::setprecision(1) << best_val_mae << " cp)\n" << std::flush;
     }
 
-    // Fuse 3-level virtual factorizer (w_global + w_region + w_hkp) into pure-integer SHOGINN4
-    NnueNetwork net(4);
+    // Fuse 3-level virtual factorizer (w_global + w_region + w_hkp) into pure-integer SHOGINN5
+    NnueNetwork net(5);
     const float qa = static_cast<float>(NnueNetwork::QA);
     const float qb = static_cast<float>(NnueNetwork::QB);
     const float qc = static_cast<float>(NnueNetwork::QC);
@@ -831,31 +862,35 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         const int32_t q = static_cast<int32_t>(std::lround(w.sm.b1[i] * qa));
         net.ft_bias[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
     }
-    for (int j = 0; j < H2; ++j) {
-        for (int c = 0; c < 2 * H1; ++c) {
-            const int32_t q = static_cast<int32_t>(std::lround(w.sm.w2[j][c] * qb));
-            net.l1_weights[j][c] = static_cast<int8_t>(std::clamp(q, -127, 127));
-        }
-        net.l1_bias[j] = static_cast<int32_t>(std::lround(w.sm.b2[j] * qa * qb));
-    }
-    for (int r = 0; r < H3; ++r) {
+    for (int b = 0; b < OUT_BUCKETS; ++b) {
+        const HeadTensors& wh = w.sm.heads[b];
+        NnueNetwork::OutputHead& nh = net.heads[static_cast<size_t>(b)];
         for (int j = 0; j < H2; ++j) {
-            const int32_t q = static_cast<int32_t>(std::lround(w.sm.w3[r][j] * qb));
-            net.l2_weights_hidden[r][j] = static_cast<int8_t>(std::clamp(q, -127, 127));
+            for (int c = 0; c < 2 * H1; ++c) {
+                const int32_t q = static_cast<int32_t>(std::lround(wh.w2[j][c] * qb));
+                nh.l1_weights[j][c] = static_cast<int8_t>(std::clamp(q, -127, 127));
+            }
+            nh.l1_bias[j] = static_cast<int32_t>(std::lround(wh.b2[j] * qa * qb));
         }
-        net.l2_bias_hidden[r] = static_cast<int32_t>(std::lround(w.sm.b3[r] * qa * qb));
+        for (int r = 0; r < H3; ++r) {
+            for (int j = 0; j < H2; ++j) {
+                const int32_t q = static_cast<int32_t>(std::lround(wh.w3[r][j] * qb));
+                nh.l2_weights_hidden[r][j] = static_cast<int8_t>(std::clamp(q, -127, 127));
+            }
+            nh.l2_bias_hidden[r] = static_cast<int32_t>(std::lround(wh.b3[r] * qa * qb));
+        }
+        for (int r = 0; r < H3; ++r) {
+            const int32_t q = static_cast<int32_t>(std::lround(wh.w4[r] * qc));
+            nh.l2_weights[r] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+        }
+        nh.l2_bias = static_cast<int32_t>(std::lround(wh.b4 * qa * qc));
     }
-    for (int r = 0; r < H3; ++r) {
-        const int32_t q = static_cast<int32_t>(std::lround(w.sm.w4[r] * qc));
-        net.l2_weights[r] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
-    }
-    net.l2_bias = static_cast<int32_t>(std::lround(w.sm.b4 * qa * qc));
     net.loaded = true;
 
     if (!net.save(cfg.output_path)) {
         std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
     } else {
-        std::cout << "[TrainNNUE-v4] Saved fused int8/int16 SHOGINN4 HalfKP weights to " << cfg.output_path << '\n';
+        std::cout << "[TrainNNUE-v5] Saved fused int8/int16 SHOGINN5 (512x2, 8-head) weights to " << cfg.output_path << '\n';
     }
 
     stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

@@ -315,8 +315,8 @@ TEST(SearcherTest, TranspositionTableReducesNodesAtFixedDepth) {
 }
 
 TEST(NnueTest, SaveLoadAndIncrementalAccumulatorMatchesFullRefresh) {
-    // Verify BOTH SHOGINN4 (HalfKP 81x1615 -> 256x2 -> 32 -> 32 -> 1) and legacy SHOGINN3
-    for (uint32_t ver : {4U, 3U}) {
+    // Verify SHOGINN5 (512x2, 8 phase heads, separated +P/G), SHOGINN4, and legacy SHOGINN3
+    for (uint32_t ver : {5U, 4U, 3U}) {
         NnueNetwork net(ver);
         std::mt19937 rng(777 + ver);
         std::uniform_int_distribution<int> ft_dist(-35, 35);
@@ -326,18 +326,20 @@ TEST(NnueTest, SaveLoadAndIncrementalAccumulatorMatchesFullRefresh) {
 
         for (auto& x : net.ft_weights) x = static_cast<int16_t>(ft_dist(rng));
         for (int i = 0; i < net.h1; ++i) net.ft_bias[i] = static_cast<int16_t>(ft_dist(rng));
-        for (auto& row : net.l1_weights) {
-            for (int i = 0; i < 2 * net.h1; ++i) row[i] = static_cast<int8_t>(l1_dist(rng));
-        }
-        for (auto& x : net.l1_bias) x = l1b_dist(rng);
-        if (ver == 4U) {
-            for (auto& row : net.l2_weights_hidden) {
-                for (auto& x : row) x = static_cast<int8_t>(l1_dist(rng));
+        for (auto& hd : net.heads) {
+            for (auto& row : hd.l1_weights) {
+                for (int i = 0; i < 2 * net.h1; ++i) row[i] = static_cast<int8_t>(l1_dist(rng));
             }
-            for (auto& x : net.l2_bias_hidden) x = l1b_dist(rng);
+            for (auto& x : hd.l1_bias) x = l1b_dist(rng);
+            if (ver >= 4U) {
+                for (auto& row : hd.l2_weights_hidden) {
+                    for (auto& x : row) x = static_cast<int8_t>(l1_dist(rng));
+                }
+                for (auto& x : hd.l2_bias_hidden) x = l1b_dist(rng);
+            }
+            for (auto& x : hd.l2_weights) x = static_cast<int16_t>(l2_dist(rng));
+            hd.l2_bias = 150;
         }
-        for (auto& x : net.l2_weights) x = static_cast<int16_t>(l2_dist(rng));
-        net.l2_bias = 150;
         net.loaded = true;
 
         const std::string tmp_path = "/tmp/shogi_ai_test_weights_v" + std::to_string(ver) + ".nnue";
