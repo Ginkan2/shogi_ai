@@ -26,6 +26,7 @@ public:
 
     std::string_view name() const override { return "alphabeta"; }
     void clear() override;
+    void prepare(const SearchConfig& config) override;
 
     SearchResult search(Position& pos,
                         IEvaluator& eval,
@@ -116,7 +117,11 @@ private:
     void flush_nodes(WorkerState& w);
     bool should_stop(WorkerState& w, bool is_main);
     int64_t elapsed_ms() const;
-    int64_t compute_time_budget_ms(const SearchLimits& limits, Color us) const;
+    struct TimeBudget {
+        int64_t soft_ms = 0;
+        int64_t hard_ms = 0;
+    };
+    TimeBudget compute_time_budget_ms(const SearchLimits& limits, Color us) const;
 
     // Shared lockless 4-way Transposition Table
     TranspositionTable tt_;
@@ -134,7 +139,10 @@ private:
     // Shared read-only search parameters & atomic coordination
     SearchConfig config_{};
     Clock::time_point start_time_;
+    int64_t soft_time_limit_ms_ = 0;
     int64_t hard_time_limit_ms_ = 0;
+    bool is_pondering_ = false;
+    const std::atomic<bool>* ponder_hit_ = nullptr;
     uint64_t node_limit_ = 0;
     const std::atomic<bool>* external_stop_ = nullptr;
     std::atomic<bool> local_stop_{false};

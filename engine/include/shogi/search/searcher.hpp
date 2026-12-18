@@ -36,7 +36,10 @@ struct SearchLimits {
     int64_t time_ms[COLOR_NB] = {0, 0};
     int64_t inc_ms[COLOR_NB] = {0, 0};
     int64_t byoyomi_ms = 0;
+    bool has_clock = false;        // true if btime/wtime/binc/winc/byoyomi was supplied
     bool infinite = false;
+    bool ponder = false;           // true on `go ponder`; switches to timed search on `ponder_hit`
+    const std::atomic<bool>* ponder_hit = nullptr;
 };
 
 // Configurable knobs for ablation experiments across search algorithms
@@ -44,6 +47,8 @@ struct SearchConfig {
     int max_depth = 64;
     int hash_mb = 64;
     int threads = 1;
+    int network_delay_ms = 120;    // GUI / pipe / thread-join safety delay
+    int byoyomi_margin_ms = 200;   // Extra safety margin for byoyomi / low clock
     bool use_tt = true;
     bool use_quiescence = true;
     bool use_pvs = true;
@@ -89,6 +94,7 @@ public:
 
     virtual std::string_view name() const = 0;
     virtual void clear() {}
+    virtual void prepare(const SearchConfig&) {}
 
     virtual SearchResult search(Position& pos,
                                 IEvaluator& eval,

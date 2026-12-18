@@ -13,6 +13,7 @@
 #include "shogi/usi/usi_engine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <random>
@@ -629,6 +630,107 @@ TEST(UsiTest, OpeningBookLoadProbeAndUsiBookFileOption) {
     EXPECT_NE(output.find("bestmove 2g2f"), std::string::npos);
 
     std::remove(book_path.c_str());
+}
+
+TEST(SearcherTest, TimeControlRespectsByoyomiLowFischerAndZeroClock) {
+    AlphaBetaSearcher searcher;
+    auto eval = create_evaluator("pst");
+    ASSERT_NE(eval, nullptr);
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_startpos(st));
+
+    SearchConfig cfg;
+    cfg.threads = 4;
+    cfg.hash_mb = 32;
+    cfg.network_delay_ms = 120;
+    cfg.byoyomi_margin_ms = 200;
+    searcher.prepare(cfg);
+
+    std::atomic<bool> stop{false};
+
+    // 1) 1-second byoyomi with 4 threads must finish well below 1000ms (with >=150ms safety buffer)
+    {
+        SearchLimits lim;
+        lim.has_clock = true;
+        lim.time_ms[BLACK] = 0;
+        lim.time_ms[WHITE] = 0;
+        lim.byoyomi_ms = 1000;
+        const auto t0 = std::chrono::steady_clock::now();
+        const SearchResult res = searcher.search(pos, *eval, lim, cfg, stop, nullptr);
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        EXPECT_FALSE(res.best_move.is_none());
+        EXPECT_TRUE(is_legal_move(pos, res.best_move));
+        EXPECT_LT(dt_ms, 850);
+    }
+
+    // 2) Low-clock Fischer (300ms remaining, 5000ms increment): MUST finish strictly below 300ms!
+    {
+        SearchLimits lim;
+        lim.has_clock = true;
+        lim.time_ms[BLACK] = 300;
+        lim.time_ms[WHITE] = 10000;
+        lim.inc_ms[BLACK] = 5000;
+        lim.inc_ms[WHITE] = 5000;
+        const auto t0 = std::chrono::steady_clock::now();
+        const SearchResult res = searcher.search(pos, *eval, lim, cfg, stop, nullptr);
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        EXPECT_FALSE(res.best_move.is_none());
+        EXPECT_TRUE(is_legal_move(pos, res.best_move));
+        EXPECT_LT(dt_ms, 220);
+    }
+
+    // 3) Zero clock sudden death (btime 0 byoyomi 0): MUST NOT fall back to 1000ms!
+    {
+        SearchLimits lim;
+        lim.has_clock = true;
+        lim.time_ms[BLACK] = 0;
+        lim.time_ms[WHITE] = 10000;
+        lim.byoyomi_ms = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const SearchResult res = searcher.search(pos, *eval, lim, cfg, stop, nullptr);
+        const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+        EXPECT_FALSE(res.best_move.is_none());
+        EXPECT_TRUE(is_legal_move(pos, res.best_move));
+        EXPECT_LT(dt_ms, 100);
+    }
+}
+
+TEST(UsiTest, PonderHitAndUsiHashPreallocationDoNotHang) {
+    UsiEngine engine;
+    std::istringstream in(
+        "usi\n"
+        "setoption name USI_Hash value 128\n"
+        "setoption name Threads value 2\n"
+        "setoption name NetworkDelay value 100\n"
+        "setoption name ByoyomiMargin value 150\n"
+        "isready\n"
+        "usinewgame\n"
+        "position startpos moves 7g7f 3c3d\n"
+        "go ponder btime 0 wtime 0 byoyomi 450\n"
+        "ponderhit\n"
+    );
+    std::ostringstream out;
+    const auto t0 = std::chrono::steady_clock::now();
+    engine.loop(in, out);
+    const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+    const std::string output = out.str();
+    EXPECT_NE(output.find("option name USI_Hash type spin"), std::string::npos);
+    EXPECT_NE(output.find("option name USI_Ponder type check default false"), std::string::npos);
+    EXPECT_NE(output.find("option name NetworkDelay type spin"), std::string::npos);
+    EXPECT_NE(output.find("option name ByoyomiMargin type spin"), std::string::npos);
+    EXPECT_NE(output.find("readyok"), std::string::npos);
+    EXPECT_NE(output.find("bestmove "), std::string::npos);
+    EXPECT_LT(dt_ms, 1000);
 }
 
 

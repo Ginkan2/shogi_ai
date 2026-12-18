@@ -106,8 +106,11 @@ void UsiEngine::handle_usi(std::ostream& out) {
     }
     oss << '\n';
 
-    oss << "option name Hash type spin default " << config_.hash_mb << " min 1 max 4096\n";
+    oss << "option name USI_Hash type spin default " << config_.hash_mb << " min 1 max 4096\n";
+    oss << "option name USI_Ponder type check default " << (usi_ponder_ ? "true" : "false") << '\n';
     oss << "option name Threads type spin default " << config_.threads << " min 1 max 32\n";
+    oss << "option name NetworkDelay type spin default " << config_.network_delay_ms << " min 0 max 5000\n";
+    oss << "option name ByoyomiMargin type spin default " << config_.byoyomi_margin_ms << " min 0 max 5000\n";
     oss << "option name MaxDepth type spin default " << config_.max_depth << " min 1 max 128\n";
     oss << "option name Seed type spin default " << config_.rng_seed << " min 0 max 2147483647\n";
     oss << "option name EvalFile type string default <empty>\n";
@@ -168,10 +171,16 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         } else {
             write_line(out, "info string Unknown Evaluator: " + value);
         }
-    } else if (name == "Hash") {
+    } else if (name == "Hash" || name == "USI_Hash") {
         config_.hash_mb = std::clamp(std::stoi(value), 1, 4096);
+    } else if (name == "USI_Ponder") {
+        usi_ponder_ = parse_bool(value);
     } else if (name == "Threads") {
         config_.threads = std::clamp(std::stoi(value), 1, 32);
+    } else if (name == "NetworkDelay") {
+        config_.network_delay_ms = std::clamp(std::stoi(value), 0, 5000);
+    } else if (name == "ByoyomiMargin") {
+        config_.byoyomi_margin_ms = std::clamp(std::stoi(value), 0, 5000);
     } else if (name == "MaxDepth") {
         config_.max_depth = std::clamp(std::stoi(value), 1, 128);
     } else if (name == "Seed") {
@@ -219,13 +228,19 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
 void UsiEngine::handle_isready(std::ostream& out) {
     stop_search();
     ensure_components();
+    if (searcher_) {
+        searcher_->prepare(config_);
+    }
     write_line(out, "readyok");
 }
 
 void UsiEngine::handle_usinewgame() {
     stop_search();
     ensure_components();
-    searcher_->clear();
+    if (searcher_) {
+        searcher_->prepare(config_);
+        searcher_->clear();
+    }
 }
 
 void UsiEngine::handle_position(std::istringstream& iss) {
@@ -298,14 +313,19 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
             }
         } else if (token == "btime") {
             iss >> limits.time_ms[BLACK];
+            limits.has_clock = true;
         } else if (token == "wtime") {
             iss >> limits.time_ms[WHITE];
+            limits.has_clock = true;
         } else if (token == "binc") {
             iss >> limits.inc_ms[BLACK];
+            limits.has_clock = true;
         } else if (token == "winc") {
             iss >> limits.inc_ms[WHITE];
+            limits.has_clock = true;
         } else if (token == "byoyomi") {
             iss >> limits.byoyomi_ms;
+            limits.has_clock = true;
         } else if (token == "depth") {
             iss >> limits.depth;
         } else if (token == "nodes") {
@@ -315,12 +335,14 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
         } else if (token == "infinite") {
             limits.infinite = true;
         } else if (token == "ponder") {
-            limits.infinite = true;
+            limits.ponder = true;
         }
     }
 
     stop_flag_.store(false, std::memory_order_release);
-    current_search_infinite_ = limits.infinite;
+    ponder_hit_flag_.store(false, std::memory_order_release);
+    limits.ponder_hit = &ponder_hit_flag_;
+    current_search_infinite_ = limits.infinite || limits.ponder;
 
     if (is_mate_search) {
         search_thread_ = std::thread([this, mate_time_ms, &out]() {
@@ -361,7 +383,7 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
         return;
     }
 
-    if (!is_mate_search && !limits.infinite && use_book_ && !book_.empty()
+    if (!is_mate_search && !limits.infinite && !limits.ponder && use_book_ && !book_.empty()
         && pos_.game_ply() <= book_max_ply_) {
         const BookProbeResult br = book_.probe(pos_, book_deterministic_, config_.rng_seed);
         if (!br.move.is_none()) {
@@ -381,9 +403,10 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
 
         SearchResult result = searcher_->search(pos_, *evaluator_, limits, config_, stop_flag_, on_info);
 
-        // Per USI specification, `go infinite` waits for `stop` before emitting bestmove
-        while (limits.infinite && !stop_flag_.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Per USI specification, `go infinite` waits for `stop`, and `go ponder` waits for `ponderhit` or `stop`
+        while ((limits.infinite || (limits.ponder && !ponder_hit_flag_.load(std::memory_order_acquire)))
+               && !stop_flag_.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
         if (result.best_move.is_none()) {
@@ -421,7 +444,12 @@ void UsiEngine::loop(std::istream& in, std::ostream& out) {
             handle_position(iss);
         } else if (cmd == "go") {
             handle_go(iss, out);
+        } else if (cmd == "ponderhit") {
+            ponder_hit_flag_.store(true, std::memory_order_release);
+            current_search_infinite_ = false;
         } else if (cmd == "stop") {
+            stop_search();
+        } else if (cmd == "gameover") {
             stop_search();
         } else if (cmd == "quit") {
             stop_search();

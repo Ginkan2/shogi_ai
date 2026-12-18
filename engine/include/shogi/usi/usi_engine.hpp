@@ -45,6 +45,7 @@ private:
     std::string searcher_name_ = "alphabeta";
     std::string evaluator_name_ = "pst";
     std::string eval_file_;
+    bool usi_ponder_ = false;
     bool use_book_ = true;
     std::string book_file_;
     int book_max_ply_ = 24;
@@ -59,6 +60,7 @@ private:
 
     std::thread search_thread_;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> ponder_hit_flag_{false};
     bool current_search_infinite_ = false;
     std::mutex out_mutex_;
 };

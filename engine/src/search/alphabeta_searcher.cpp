@@ -69,6 +69,18 @@ void AlphaBetaSearcher::clear() {
     }
 }
 
+void AlphaBetaSearcher::prepare(const SearchConfig& config) {
+    const int hash_mb = std::clamp(config.hash_mb, 1, 4096);
+    if (hash_mb != configured_hash_mb_) {
+        tt_.resize(static_cast<size_t>(hash_mb));
+        configured_hash_mb_ = hash_mb;
+    }
+    const int num_threads = std::clamp(config.threads, 1, 32);
+    while (static_cast<int>(workers_.size()) < num_threads) {
+        workers_.push_back(std::make_unique<WorkerState>());
+    }
+}
+
 int AlphaBetaSearcher::score_move(const WorkerState& w, const Position& pos, Color us,
                                   Move m, Move tt_move, Move countermove, int ply) const {
     if (!tt_move.is_none() && m == tt_move) {
@@ -135,32 +147,74 @@ int64_t AlphaBetaSearcher::elapsed_ms() const {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start_time_).count();
 }
 
-int64_t AlphaBetaSearcher::compute_time_budget_ms(const SearchLimits& limits, Color us) const {
-    if (limits.infinite) return 0;
-    if (limits.movetime_ms > 0) return limits.movetime_ms;
+AlphaBetaSearcher::TimeBudget AlphaBetaSearcher::compute_time_budget_ms(const SearchLimits& limits, Color us) const {
+    if (limits.infinite) return {0, 0};
+    if (limits.movetime_ms > 0) {
+        return {std::max<int64_t>(1, limits.movetime_ms / 2), limits.movetime_ms};
+    }
 
-    const int64_t rem = limits.time_ms[us];
-    const int64_t inc = limits.inc_ms[us];
-    const int64_t byo = limits.byoyomi_ms;
+    const int64_t rem = std::max<int64_t>(0, limits.time_ms[us]);
+    const int64_t inc = std::max<int64_t>(0, limits.inc_ms[us]);
+    const int64_t byo = std::max<int64_t>(0, limits.byoyomi_ms);
 
-    if (rem > 0 || inc > 0 || byo > 0) {
-        int64_t budget = 0;
-        if (rem > 0) {
-            budget = rem / 28 + inc;
-            if (byo > 0) {
-                budget = std::max(budget, byo - 50);
-            }
-            budget = std::min(budget, std::max<int64_t>(10, rem + byo - 50));
-        } else {
-            budget = std::max<int64_t>(10, (byo > 0 ? byo : inc) - 50);
+    if (limits.has_clock || rem > 0 || inc > 0 || byo > 0) {
+        if (rem == 0 && inc == 0 && byo == 0) {
+            return {5, 5};
         }
-        return std::max<int64_t>(10, budget);
+
+        const int64_t base_safety = std::max<int64_t>(
+            20, static_cast<int64_t>(config_.network_delay_ms) + static_cast<int64_t>(config_.byoyomi_margin_ms));
+
+        if (byo > 0) {
+            const int64_t total_avail = rem + byo;
+            const int64_t safety = (total_avail <= base_safety * 2)
+                                       ? std::min<int64_t>(base_safety, total_avail / 3)
+                                       : base_safety;
+            const int64_t max_hard = std::max<int64_t>(5, total_avail - safety);
+            if (rem == 0) {
+                const int64_t hard = max_hard;
+                const int64_t soft = std::max<int64_t>(5, (hard * 72) / 100);
+                return {soft, hard};
+            }
+            const int64_t byo_safety = (byo <= base_safety * 2) ? std::min<int64_t>(base_safety, byo / 3) : base_safety;
+            const int64_t byo_safe = std::max<int64_t>(5, byo - byo_safety);
+            const int64_t target_soft = rem / 35 + (byo_safe * 65) / 100;
+            const int64_t soft = std::clamp<int64_t>(target_soft, 5, std::max<int64_t>(5, (max_hard * 75) / 100));
+            const int64_t hard = std::clamp<int64_t>(std::max<int64_t>(soft * 2, byo_safe), soft, max_hard);
+            return {soft, hard};
+        }
+
+        if (inc > 0) {
+            // Fischer increment is added AFTER the move, so we must strictly finish inside `rem`.
+            if (rem == 0) {
+                return {5, 5};
+            }
+            if (rem <= base_safety + 100) {
+                const int64_t t = std::max<int64_t>(5, rem / 4);
+                return {t, t};
+            }
+            const int64_t max_hard = std::max<int64_t>(5, rem - base_safety);
+            const int64_t target_soft = rem / 35 + (inc * 70) / 100;
+            const int64_t soft = std::clamp<int64_t>(target_soft, 5, std::max<int64_t>(5, (max_hard * 65) / 100));
+            const int64_t hard = std::clamp<int64_t>(soft * 2, soft, std::max<int64_t>(soft, (max_hard * 85) / 100));
+            return {soft, hard};
+        }
+
+        // Sudden death (kiremake): rem > 0, byo == 0, inc == 0
+        if (rem <= base_safety + 200) {
+            const int64_t t = std::max<int64_t>(5, rem / 10);
+            return {t, t};
+        }
+        const int64_t max_hard = std::max<int64_t>(5, rem - base_safety);
+        const int64_t soft = std::clamp<int64_t>(rem / 45, 5, std::max<int64_t>(5, max_hard / 4));
+        const int64_t hard = std::clamp<int64_t>(rem / 18, soft, std::max<int64_t>(soft, max_hard / 2));
+        return {soft, hard};
     }
 
     if (limits.depth == 0 && limits.nodes == 0) {
-        return 1000;
+        return {500, 1000};
     }
-    return 0;
+    return {0, 0};
 }
 
 void AlphaBetaSearcher::flush_nodes(WorkerState& w) {
@@ -182,17 +236,23 @@ bool AlphaBetaSearcher::should_stop(WorkerState& w, bool is_main) {
         return true;
     }
 
-    if ((w.nodes & 2047ULL) == 0) {
+    if ((w.nodes & 511ULL) == 0) {
         flush_nodes(w);
         if (node_limit_ > 0 && shared_nodes_.load(std::memory_order_relaxed) >= node_limit_) {
             local_stop_.store(true, std::memory_order_relaxed);
             w.aborted = true;
             return true;
         }
-        if (is_main && hard_time_limit_ms_ > 0 && elapsed_ms() >= hard_time_limit_ms_) {
-            local_stop_.store(true, std::memory_order_relaxed);
-            w.aborted = true;
-            return true;
+        if (is_main) {
+            if (is_pondering_ && ponder_hit_ && ponder_hit_->load(std::memory_order_acquire)) {
+                is_pondering_ = false;
+                start_time_ = Clock::now();
+            }
+            if (!is_pondering_ && hard_time_limit_ms_ > 0 && elapsed_ms() >= hard_time_limit_ms_) {
+                local_stop_.store(true, std::memory_order_relaxed);
+                w.aborted = true;
+                return true;
+            }
         }
     }
     return false;
@@ -651,30 +711,33 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
                                        const SearchConfig& config,
                                        const std::atomic<bool>& stop_flag,
                                        const InfoCallback& on_info) {
-    config_ = config;
-    const int num_threads = std::clamp(config_.threads, 1, 32);
-
-    if (config_.hash_mb != configured_hash_mb_) {
-        tt_.resize(static_cast<size_t>(config_.hash_mb));
-        configured_hash_mb_ = config_.hash_mb;
-    }
-    if (config_.use_tt) {
-        tt_.new_search();
-    }
-
-    while (static_cast<int>(workers_.size()) < num_threads) {
-        workers_.push_back(std::make_unique<WorkerState>());
-    }
-    for (int t = 0; t < num_threads; ++t) {
-        workers_[t]->prepare_for_search();
-    }
-
+    // Record start_time_ FIRST so any allocation or setup overhead is strictly accounted for
     start_time_ = Clock::now();
-    hard_time_limit_ms_ = compute_time_budget_ms(limits, pos.side_to_move());
+    config_ = config;
+    prepare(config_);
+
+    const TimeBudget budget = compute_time_budget_ms(limits, pos.side_to_move());
+    soft_time_limit_ms_ = budget.soft_ms;
+    hard_time_limit_ms_ = budget.hard_ms;
+    ponder_hit_ = limits.ponder_hit;
+    is_pondering_ = limits.ponder && !(ponder_hit_ && ponder_hit_->load(std::memory_order_acquire));
     node_limit_ = limits.nodes;
     external_stop_ = &stop_flag;
     local_stop_.store(false, std::memory_order_relaxed);
     shared_nodes_.store(0, std::memory_order_relaxed);
+
+    // Avoid helper thread spawn/clone/join overhead when time budget is very small
+    int num_threads = std::clamp(config_.threads, 1, 32);
+    if (!limits.infinite && !is_pondering_ && hard_time_limit_ms_ > 0 && hard_time_limit_ms_ < 80) {
+        num_threads = 1;
+    }
+
+    if (config_.use_tt) {
+        tt_.new_search();
+    }
+    for (int t = 0; t < num_threads; ++t) {
+        workers_[t]->prepare_for_search();
+    }
 
     SearchResult result;
 
@@ -691,7 +754,7 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
     result.pv = {root_moves[0]};
 
     // Instant root 1-ply mate shortcut
-    if (config_.use_mate1ply && !limits.infinite && !pos.in_check()) {
+    if (config_.use_mate1ply && !limits.infinite && !is_pondering_ && !pos.in_check()) {
         const Move mate1 = find_mate_in_1(pos);
         if (!mate1.is_none()) {
             result.best_move = mate1;
@@ -717,7 +780,8 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
     }
 
     // Root df-pn forced mate shortcut (zero NPS overhead on normal search; exits in <1us if no checks)
-    if (config_.use_mate_solver && config_.mate_solver_nodes > 0 && !limits.infinite) {
+    const bool allow_dfpn_time = (hard_time_limit_ms_ == 0 || hard_time_limit_ms_ >= 50);
+    if (config_.use_mate_solver && config_.mate_solver_nodes > 0 && !limits.infinite && !is_pondering_ && allow_dfpn_time) {
         uint64_t dfpn_nodes = static_cast<uint64_t>(config_.mate_solver_nodes);
         if (limits.nodes > 0) {
             dfpn_nodes = std::min<uint64_t>(dfpn_nodes, limits.nodes / 8);
@@ -906,11 +970,16 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
             on_info(info);
         }
 
+        if (is_pondering_ && ponder_hit_ && ponder_hit_->load(std::memory_order_acquire)) {
+            is_pondering_ = false;
+            start_time_ = Clock::now();
+        }
+
         if (!limits.infinite && is_mate_score(score)) {
             break;
         }
 
-        if (hard_time_limit_ms_ > 0 && elapsed_ms() * 2 >= hard_time_limit_ms_) {
+        if (!is_pondering_ && soft_time_limit_ms_ > 0 && elapsed_ms() >= soft_time_limit_ms_) {
             break;
         }
     }
