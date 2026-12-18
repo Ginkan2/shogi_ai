@@ -162,6 +162,21 @@ def _paired_mcnemar(base_hits: Sequence[bool], cand_hits: Sequence[bool]) -> Dic
     }
 
 
+def _ply_bucket_specs(min_ply: int, max_ply: int) -> List[Tuple[str, int, int]]:
+    if max_ply <= 30:
+        return [("ply_01_10", 1, 10), ("ply_11_20", 11, 20), ("ply_21_30", 21, 30)]
+    if min_ply >= 35 and max_ply <= 120:
+        return [("ply_41_60", 41, 60), ("ply_61_85", 61, 85), ("ply_86_110", 86, 110)]
+    span = max(1, max_ply - min_ply + 1)
+    c1 = min_ply + span // 3 - 1
+    c2 = min_ply + (2 * span) // 3 - 1
+    return [
+        (f"ply_{min_ply:02d}_{c1:02d}", min_ply, c1),
+        (f"ply_{c1 + 1:02d}_{c2:02d}", c1 + 1, c2),
+        (f"ply_{c2 + 1:02d}_{max_ply:02d}", c2 + 1, max_ply),
+    ]
+
+
 def compare_opening_reports(
     base_report: Dict[str, object],
     cand_report: Dict[str, object],
@@ -198,19 +213,22 @@ def compare_opening_reports(
             )
         return out
 
-    return {
+    ply_range = cand_report.get("ply_range") or base_report.get("ply_range") or [1, 30]
+    specs = _ply_bucket_specs(int(ply_range[0]), int(ply_range[1]))
+    res: Dict[str, object] = {
         "base_label": base_report.get("label", "base"),
         "cand_label": cand_report.get("label", "cand"),
         "overall": bucket_compare(matched),
-        "ply_01_10": bucket_compare([(b, c) for b, c in matched if 1 <= int(b["ply"]) <= 10]),
-        "ply_11_20": bucket_compare([(b, c) for b, c in matched if 11 <= int(b["ply"]) <= 20]),
-        "ply_21_30": bucket_compare([(b, c) for b, c in matched if 21 <= int(b["ply"]) <= 30]),
     }
+    for bname, lo, hi in specs:
+        res[bname] = bucket_compare([(b, c) for b, c in matched if lo <= int(b["ply"]) <= hi])
+    return res
 
 
 def print_opening_comparison(cmp_res: Dict[str, object]) -> None:
     print(f"\n=== Paired Comparison: {cmp_res['cand_label']} vs {cmp_res['base_label']} ===")
-    for bname in ("overall", "ply_01_10", "ply_11_20", "ply_21_30"):
+    bucket_keys = [k for k in cmp_res.keys() if k not in ("base_label", "cand_label")]
+    for bname in bucket_keys:
         b = cmp_res[bname]  # type: ignore[index]
         m = b["matched"]
         if m == 0:
@@ -625,14 +643,14 @@ def evaluate_opening_quality(
 
     all_rows.sort(key=lambda r: (str(r["source"]), int(r["ply"])))
 
-    buckets = {
+    specs = _ply_bucket_specs(min_ply, max_ply)
+    buckets: Dict[str, Dict[str, object]] = {
         "overall": _summarize_bucket(all_rows),
-        "ply_01_10": _summarize_bucket([r for r in all_rows if 1 <= int(r["ply"]) <= 10]),
-        "ply_11_20": _summarize_bucket([r for r in all_rows if 11 <= int(r["ply"]) <= 20]),
-        "ply_21_30": _summarize_bucket([r for r in all_rows if 21 <= int(r["ply"]) <= 30]),
     }
+    for bname, lo, hi in specs:
+        buckets[bname] = _summarize_bucket([r for r in all_rows if lo <= int(r["ply"]) <= hi])
 
-    sanity = _run_sanity_lines(engine_path, opts, nodes, movetime_ms, depth)
+    sanity = _run_sanity_lines(engine_path, opts, nodes, movetime_ms, depth) if min_ply <= 10 else []
 
     repo_root = Path(__file__).resolve().parents[2]
     git_rev = _git_commit(repo_root)
@@ -682,7 +700,7 @@ def evaluate_opening_quality(
         f"Suite: {suite_path.name} | Positions: {ov['count']} (plies {min_ply}..{max_ply}) "
         f"| Limits: {report['limits']} | Referee: {referee_path.name if referee_path else 'None'}"
     )
-    for bname in ("overall", "ply_01_10", "ply_11_20", "ply_21_30"):
+    for bname in buckets.keys():
         b = buckets[bname]
         if b.get("count", 0) == 0:
             continue
@@ -702,10 +720,11 @@ def evaluate_opening_quality(
     if cmp_res is not None:
         print_opening_comparison(cmp_res)
 
-    print("  --- Classic Opening Sanity Check ---")
-    for row in sanity:
-        sc = f"{row['score_cp']:+d} cp" if row["score_cp"] is not None else "n/a"
-        print(f"    {row['label']:<42s} -> {row['bestmove']:<6s} ({sc}, d={row['depth']})")
+    if sanity:
+        print("  --- Classic Opening Sanity Check ---")
+        for row in sanity:
+            sc = f"{row['score_cp']:+d} cp" if row["score_cp"] is not None else "n/a"
+            print(f"    {row['label']:<42s} -> {row['bestmove']:<6s} ({sc}, d={row['depth']})")
     if out_json is not None:
         print(f"Saved opening report ({len(all_rows)} samples) to: {out_json}")
 
