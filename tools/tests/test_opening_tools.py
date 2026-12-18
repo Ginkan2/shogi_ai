@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
+from shogi_lab.book_builder import _infer_black_outcome, build_opening_book
 from shogi_lab.csa_parser import parse_csa_text
 from shogi_lab.opening_eval import _summarize_bucket, compare_opening_reports
 from shogi_lab.usi_client import parse_info_line
@@ -127,6 +130,32 @@ PI
         upper = parse_info_line("info depth 14 score cp 56 upperbound nodes 100000 pv 2g2f")
         self.assertEqual(upper.score_cp, 56)
         self.assertEqual(upper.score_bound, "upperbound")
+
+    def test_book_builder_outcome_and_shogibook_export(self) -> None:
+        g = parse_csa_text(SAMPLE_CSA)
+        # 5 moves played -> Black played move 5 -> %TORYO means White resigned -> Black win (1.0)
+        self.assertEqual(_infer_black_outcome(g), 1.0)
+
+        arbiter = Path("/home/ginka/shogi_ai/build/shogi_engine")
+        if arbiter.exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_p = Path(tmp)
+                for i in range(4):
+                    (tmp_p / f"g{i}.csa").write_text(SAMPLE_CSA, encoding="utf-8")
+                out_book = tmp_p / "book.txt"
+                res = build_opening_book(
+                    [tmp_p],
+                    out_book,
+                    arbiter,
+                    max_ply=4,
+                    min_count=3,
+                    min_game_plies=4,
+                )
+                self.assertEqual(res["valid_games"], 4)
+                self.assertGreaterEqual(res["positions"], 2)
+                txt = out_book.read_text(encoding="utf-8")
+                self.assertIn("# SHOGIBOOK1", txt)
+                self.assertIn("7g7f ", txt)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 #include "shogi/core/position.hpp"
 #include "shogi/eval/evaluator.hpp"
+#include "shogi/search/opening_book.hpp"
 #include "shogi/search/searcher.hpp"
 
 #include <atomic>
@@ -44,6 +45,12 @@ private:
     std::string searcher_name_ = "alphabeta";
     std::string evaluator_name_ = "pst";
     std::string eval_file_;
+    bool use_book_ = true;
+    std::string book_file_;
+    int book_max_ply_ = 24;
+    bool book_deterministic_ = true;
+    OpeningBook book_;
+    bool book_dirty_ = false;
     SearchConfig config_;
 
     std::unique_ptr<ISearcher> searcher_;

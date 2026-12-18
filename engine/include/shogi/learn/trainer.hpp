@@ -45,6 +45,8 @@ struct TrainConfig {
     float lr = 0.004f;
     float weight_decay = 1e-4f;
     float result_lambda = 0.35f; // Weight of game result vs search score
+    float opening_weight = 1.0f; // Loss gradient multiplier for positions with ply <= opening_ply_max
+    int opening_ply_max = 24;    // 1-based ply threshold for opening_weight
     float val_ratio = 0.1f;
     uint64_t seed = 42;
 };

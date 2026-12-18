@@ -43,6 +43,7 @@ add_library(shogi_lib STATIC
     engine/src/eval/nnue.cpp
     engine/src/eval/evaluator_factory.cpp
     engine/src/search/tt.cpp
+    engine/src/search/opening_book.cpp
     engine/src/search/mate_solver.cpp
     engine/src/search/random_searcher.cpp
     engine/src/search/alphabeta_searcher.cpp

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from shogi_lab.benchmark import run_benchmark
+from shogi_lab.book_builder import build_opening_book
 from shogi_lab.csa_parser import export_opening_eval_suite, extract_csa_openings
 from shogi_lab.cui_play import play_cui
 from shogi_lab.floodgate import fetch_floodgate_csa
@@ -192,6 +193,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sp.add_argument("--out", type=Path, default=repo_root / "experiments" / "selfplay.tsv")
     p_sp.add_argument("--seed", type=int, default=20261218)
 
+    # --- build-book subcommand ---
+    p_bk = sub.add_parser("build-book", help="Build SHOGIBOOK1 opening book from CSA game records")
+    p_bk.add_argument("--csa", type=Path, nargs="+", required=True, help="CSA files or directories")
+    p_bk.add_argument("--out", type=Path, default=repo_root / "data" / "books" / "floodgate_book.txt")
+    p_bk.add_argument("--max-ply", type=int, default=24)
+    p_bk.add_argument("--min-count", type=int, default=3)
+    p_bk.add_argument("--min-win-rate", type=float, default=0.42)
+    p_bk.add_argument("--min-avg-eval", type=int, default=-120)
+    p_bk.add_argument("--min-game-plies", type=int, default=50)
+    p_bk.add_argument("--max-moves-per-pos", type=int, default=4)
+    p_bk.add_argument("--arbiter", type=Path, default=_default_engine_path())
+
     # --- train-nnue subcommand ---
     p_tr = sub.add_parser("train-nnue", help="Train and export quantized .nnue weights")
     p_tr.add_argument("--backend", choices=["cpp", "torch"], default="cpp")
@@ -204,6 +217,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tr.add_argument("--lr", type=float, default=0.004)
     p_tr.add_argument("--wd", type=float, default=1e-4)
     p_tr.add_argument("--lambda", dest="result_lambda", type=float, default=0.35)
+    p_tr.add_argument("--opening-weight", type=float, default=1.0)
+    p_tr.add_argument("--opening-ply-max", type=int, default=24)
     p_tr.add_argument("--seed", type=int, default=42)
 
     args = parser.parse_args(argv)
@@ -430,6 +445,24 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd += ["--eval-file", args.eval_file]
         return subprocess.call(cmd)
 
+    if args.command == "build-book":
+        res = build_opening_book(
+            csa_paths=args.csa,
+            out_path=args.out,
+            arbiter_path=args.arbiter,
+            max_ply=args.max_ply,
+            min_count=args.min_count,
+            min_win_rate=args.min_win_rate,
+            min_avg_eval=args.min_avg_eval,
+            min_game_plies=args.min_game_plies,
+            max_moves_per_pos=args.max_moves_per_pos,
+        )
+        print(
+            f"[Book] Loaded {res['loaded_games']} games (valid={res['valid_games']}) -> "
+            f"wrote {res['positions']} positions ({res['moves']} moves) to {args.out}"
+        )
+        return 0
+
     if args.command == "train-nnue":
         args.out.parent.mkdir(parents=True, exist_ok=True)
         if args.backend == "torch":
@@ -455,6 +488,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "--lr", str(args.lr),
             "--wd", str(args.wd),
             "--lambda", str(args.result_lambda),
+            "--opening-weight", str(args.opening_weight),
+            "--opening-ply-max", str(args.opening_ply_max),
             "--seed", str(args.seed),
         ]
         return subprocess.call(cmd)

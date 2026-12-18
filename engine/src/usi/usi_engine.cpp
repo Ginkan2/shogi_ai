@@ -65,6 +65,13 @@ void UsiEngine::stop_search() {
 }
 
 void UsiEngine::ensure_components() {
+    if (book_dirty_) {
+        book_.clear();
+        if (use_book_ && !book_file_.empty()) {
+            book_.load(book_file_);
+        }
+        book_dirty_ = false;
+    }
     if (!components_dirty_ && searcher_ && evaluator_) {
         return;
     }
@@ -104,6 +111,10 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << "option name MaxDepth type spin default " << config_.max_depth << " min 1 max 128\n";
     oss << "option name Seed type spin default " << config_.rng_seed << " min 0 max 2147483647\n";
     oss << "option name EvalFile type string default <empty>\n";
+    oss << "option name UseBook type check default " << (use_book_ ? "true" : "false") << '\n';
+    oss << "option name BookFile type string default <empty>\n";
+    oss << "option name BookMaxPly type spin default " << book_max_ply_ << " min 0 max 60\n";
+    oss << "option name BookDeterministic type check default " << (book_deterministic_ ? "true" : "false") << '\n';
     oss << "option name UseTT type check default " << (config_.use_tt ? "true" : "false") << '\n';
     oss << "option name UseQuiescence type check default " << (config_.use_quiescence ? "true" : "false") << '\n';
     oss << "option name UsePVS type check default " << (config_.use_pvs ? "true" : "false") << '\n';
@@ -168,6 +179,16 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
     } else if (name == "EvalFile") {
         eval_file_ = (value == "<empty>") ? "" : value;
         components_dirty_ = true;
+    } else if (name == "UseBook") {
+        use_book_ = parse_bool(value);
+        book_dirty_ = true;
+    } else if (name == "BookFile") {
+        book_file_ = (value == "<empty>") ? "" : value;
+        book_dirty_ = true;
+    } else if (name == "BookMaxPly") {
+        book_max_ply_ = std::clamp(std::stoi(value), 0, 60);
+    } else if (name == "BookDeterministic") {
+        book_deterministic_ = parse_bool(value);
     } else if (name == "UseTT") {
         config_.use_tt = parse_bool(value);
     } else if (name == "UseQuiescence") {
@@ -338,6 +359,19 @@ void UsiEngine::handle_go(std::istringstream& iss, std::ostream& out) {
             }
         });
         return;
+    }
+
+    if (!is_mate_search && !limits.infinite && use_book_ && !book_.empty()
+        && pos_.game_ply() <= book_max_ply_) {
+        const BookProbeResult br = book_.probe(pos_, book_deterministic_, config_.rng_seed);
+        if (!br.move.is_none()) {
+            std::ostringstream info;
+            info << "info depth 1 seldepth 1 score cp " << br.score_cp
+                 << " nodes 0 time 0 pv " << br.move.to_usi();
+            write_line(out, info.str());
+            write_line(out, "bestmove " + br.move.to_usi());
+            return;
+        }
     }
 
     search_thread_ = std::thread([this, limits, &out]() {

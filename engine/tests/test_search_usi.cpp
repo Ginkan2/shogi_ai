@@ -7,12 +7,14 @@
 #include "shogi/eval/nnue.hpp"
 #include "shogi/eval/pst.hpp"
 #include "shogi/search/alphabeta_searcher.hpp"
+#include "shogi/search/opening_book.hpp"
 #include "shogi/search/searcher.hpp"
 #include "shogi/search/tt.hpp"
 #include "shogi/usi/usi_engine.hpp"
 
 #include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <random>
 #include <set>
 #include <sstream>
@@ -586,6 +588,47 @@ TEST(SearcherTest, ScoreRootCandidatesFiltersBlundersAndKeepsTopMargin) {
     ASSERT_FALSE(cap_cands.empty());
     EXPECT_EQ(cap_cands[0].move.to_usi(), "5g5e");
     EXPECT_EQ(cap_cands.size(), 1U);
+}
+
+TEST(UsiTest, OpeningBookLoadProbeAndUsiBookFileOption) {
+    const std::string book_path = "/tmp/shogi_test_book.txt";
+    {
+        std::ofstream ofs(book_path);
+        ofs << "# SHOGIBOOK1\n"
+            << "sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b -\n"
+            << "2g2f 500 20 15\n"
+            << "7g7f 300 12 10\n"
+            << "9i9a 9999 99 99\n"; // Illegal move must be ignored cleanly
+    }
+
+    OpeningBook book;
+    ASSERT_TRUE(book.load(book_path));
+    EXPECT_EQ(book.position_count(), 1U);
+
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_startpos(st));
+    const BookProbeResult br = book.probe(pos, true, 42);
+    EXPECT_EQ(br.move.to_usi(), "2g2f");
+    EXPECT_EQ(br.score_cp, 15);
+
+    // USI integration: setting BookFile returns instant book bestmove (nodes 0)
+    UsiEngine engine;
+    std::istringstream in(
+        "usi\n"
+        "setoption name BookFile value " + book_path + "\n"
+        "isready\n"
+        "position startpos\n"
+        "go depth 4\n"
+        "quit\n");
+    std::ostringstream out;
+    engine.loop(in, out);
+    const std::string output = out.str();
+    EXPECT_NE(output.find("option name BookFile type string"), std::string::npos);
+    EXPECT_NE(output.find("nodes 0"), std::string::npos);
+    EXPECT_NE(output.find("bestmove 2g2f"), std::string::npos);
+
+    std::remove(book_path.c_str());
 }
 
 

@@ -119,7 +119,7 @@ inline void fmadd_row_512(float* gw, float* dh, const float* w, const float* h, 
 #endif
 }
 
-// Flat-pooled sample representation: 24 bytes/sample, zero per-sample heap allocations
+// Flat-pooled sample representation: 28 bytes/sample, zero per-sample heap allocations
 struct SampleMeta {
     uint32_t us_off = 0;
     uint32_t them_off = 0;
@@ -127,6 +127,7 @@ struct SampleMeta {
     uint8_t them_len = 0;
     uint8_t ksq_us = 0;
     uint8_t ksq_them = 0;
+    uint16_t ply = 1;
     float mat_cp = 0.0f;
     float score_cp = 0.0f;
     float result = 0.5f;
@@ -230,7 +231,8 @@ float forward_backward_sample(const Dataset& ds,
                               SmallTensors* sm_grad,
                               float* out_daus,
                               float* out_dath,
-                              float* out_mae_cp = nullptr) {
+                              float* out_mae_cp = nullptr,
+                              float sample_weight = 1.0f) {
     const SampleMeta& s = ds.samples[sample_idx];
     const uint16_t* us_feats = ds.feat_pool.data() + s.us_off;
     const uint16_t* them_feats = ds.feat_pool.data() + s.them_off;
@@ -300,7 +302,7 @@ float forward_backward_sample(const Dataset& ds,
     }
 
     if (sm_grad != nullptr) {
-        const float d_out = 2.0f * diff * pred_prob * (1.0f - pred_prob) * (SCALE / SIGMOID_K);
+        const float d_out = 2.0f * diff * pred_prob * (1.0f - pred_prob) * (SCALE / SIGMOID_K) * sample_weight;
         sm_grad->b4 += d_out;
 
         // Backprop L3 -> L2 (32 -> 32)
@@ -379,6 +381,7 @@ bool load_dataset(const std::string& path, Dataset& ds) {
         if (!pos.set_sfen(sfen, st)) continue;
 
         SampleMeta s;
+        s.ply = static_cast<uint16_t>(std::clamp(pos.game_ply(), 1, 65535));
         s.mat_cp = static_cast<float>(mat_eval.evaluate(pos));
         s.score_cp = score_cp;
         s.result = result;
@@ -488,7 +491,8 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     std::cout << "[TrainNNUE-v4] Loaded " << total_n << " samples (train=" << train_n
               << ", val=" << stats.val_samples
               << ") | HalfKP 81x1615 -> 256x2 -> 32 -> 32 -> 1 (3-Level Factorized Sparse-AdamW) | threads="
-              << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs << '\n'
+              << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs
+              << " | open_w=" << cfg.opening_weight << " (ply<=" << cfg.opening_ply_max << ")\n"
               << std::flush;
 
     uint32_t global_step = 0;
@@ -547,11 +551,17 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                         thread_sm_grads[static_cast<size_t>(t)].zero();
                         double lsum = 0.0;
                         for (size_t li = local0; li < local1; ++li) {
+                            const size_t sidx = order[b_start + li];
+                            const float sw = (ds.samples[sidx].ply <= static_cast<uint16_t>(cfg.opening_ply_max))
+                                                 ? cfg.opening_weight
+                                                 : 1.0f;
                             lsum += forward_backward_sample(
-                                ds, order[b_start + li], w, cfg.result_lambda,
+                                ds, sidx, w, cfg.result_lambda,
                                 &thread_sm_grads[static_cast<size_t>(t)],
                                 batch_daus.data() + li * H1,
-                                batch_dath.data() + li * H1);
+                                batch_dath.data() + li * H1,
+                                nullptr,
+                                sw);
                         }
                         t_loss[static_cast<size_t>(t)] = lsum;
                     });

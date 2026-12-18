@@ -182,6 +182,8 @@ int main(int argc, char* argv[]) {
             else if (k == "--lr") cfg.lr = std::stof(v);
             else if (k == "--wd") cfg.weight_decay = std::stof(v);
             else if (k == "--lambda") cfg.result_lambda = std::stof(v);
+            else if (k == "--opening-weight") cfg.opening_weight = std::stof(v);
+            else if (k == "--opening-ply-max") cfg.opening_ply_max = std::stoi(v);
             else if (k == "--seed") cfg.seed = std::stoull(v);
         }
         if (cfg.data_path.empty()) {
