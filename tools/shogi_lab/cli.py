@@ -9,9 +9,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from shogi_lab.benchmark import run_benchmark
+from shogi_lab.csa_parser import export_opening_eval_suite, extract_csa_openings
 from shogi_lab.cui_play import play_cui
+from shogi_lab.floodgate import fetch_floodgate_csa
 from shogi_lab.gauntlet import run_gauntlet
 from shogi_lab.match_runner import EngineSpec, TimeControl, load_openings, run_match
+from shogi_lab.opening_eval import evaluate_opening_quality
 from shogi_lab.openings import extract_balanced_openings
 from shogi_lab.train_nnue_torch import train_nnue_torch
 
@@ -72,7 +75,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_gauntlet.add_argument("--shared-opt", action="append", help="USI option applied to both sides (Key=Value)")
     p_gauntlet.add_argument("--anchors-file", type=Path, default=repo_root / "data" / "anchors.json")
     p_gauntlet.add_argument("--anchors", type=str, default=None, help="Comma-separated anchor IDs (e.g. pst,gen2,gen4)")
-    p_gauntlet.add_argument("--openings", type=Path, default=repo_root / "data" / "openings" / "balanced_500.sfen")
+    p_gauntlet.add_argument("--openings", type=Path, default=repo_root / "data" / "openings" / "floodgate_500.sfen")
     p_gauntlet.add_argument("--arbiter", type=Path, default=_default_engine_path())
     p_gauntlet.add_argument("--games", type=int, default=200, help="Games per anchor (even; 200 = 100 pairs)")
     p_gauntlet.add_argument("--depth", type=int, default=None)
@@ -119,6 +122,50 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_play.add_argument("--depth", type=int, default=None)
     p_play.add_argument("--movetime", type=int, default=1000, help="AI think time in ms")
 
+    # --- fetch-floodgate subcommand ---
+    p_fg = sub.add_parser("fetch-floodgate", help="Download public Floodgate CSA game records")
+    p_fg.add_argument("--out-dir", type=Path, default=repo_root / "experiments" / "floodgate_csa")
+    p_fg.add_argument("--games", type=int, default=300)
+    p_fg.add_argument("--start-date", type=str, default=None, help="ISO date YYYY-MM-DD to scan backwards from")
+    p_fg.add_argument("--max-days", type=int, default=30)
+    p_fg.add_argument("--delay", type=float, default=0.05)
+
+    # --- extract-csa-openings subcommand ---
+    p_csa = sub.add_parser("extract-csa-openings", help="Extract openings & eval suite from CSA game records")
+    p_csa.add_argument("--csa", type=Path, nargs="+", required=True, help="CSA files or directories")
+    p_csa.add_argument("--out", type=Path, default=repo_root / "data" / "openings" / "floodgate_500.sfen")
+    p_csa.add_argument("--out-eval-suite", type=Path, default=None, help="Optional JSON opening eval suite path")
+    p_csa.add_argument("--count", type=int, default=500)
+    p_csa.add_argument("--eval-games", type=int, default=200)
+    p_csa.add_argument("--min-ply", type=int, default=8)
+    p_csa.add_argument("--max-ply", type=int, default=24)
+    p_csa.add_argument("--max-abs-eval", type=float, default=200.0)
+    p_csa.add_argument("--min-game-plies", type=int, default=60)
+    p_csa.add_argument("--seed", type=int, default=20261218)
+    p_csa.add_argument("--arbiter", type=Path, default=_default_engine_path())
+
+    # --- eval-opening subcommand ---
+    p_oe = sub.add_parser("eval-opening", help="Measure opening move agreement & optional referee cp-loss")
+    p_oe.add_argument("--suite", type=Path, required=True, help="Floodgate JSON suite or directory of .csa files")
+    p_oe.add_argument("--engine", type=Path, default=_default_engine_path())
+    p_oe.add_argument("--arbiter", type=Path, default=_default_engine_path())
+    p_oe.add_argument("--name", type=str, default="Candidate")
+    p_oe.add_argument("--opt", action="append", help="USI option for candidate (Key=Value)")
+    p_oe.add_argument("--min-ply", type=int, default=1)
+    p_oe.add_argument("--max-ply", type=int, default=30)
+    p_oe.add_argument("--max-games", type=int, default=100)
+    p_oe.add_argument("--max-positions", type=int, default=1000)
+    p_oe.add_argument("--nodes", type=int, default=None)
+    p_oe.add_argument("--movetime", type=int, default=None)
+    p_oe.add_argument("--depth", type=int, default=None)
+    p_oe.add_argument("--concurrency", type=int, default=12)
+    p_oe.add_argument("--referee", type=Path, default=None, help="Optional external USI referee engine (e.g. YaneuraOu)")
+    p_oe.add_argument("--referee-opt", action="append", help="USI option for referee (Key=Value)")
+    p_oe.add_argument("--referee-nodes", type=int, default=None)
+    p_oe.add_argument("--referee-movetime", type=int, default=100)
+    p_oe.add_argument("--referee-depth", type=int, default=None)
+    p_oe.add_argument("--out", type=Path, default=None)
+
     # --- selfplay subcommand ---
     p_sp = sub.add_parser("selfplay", help="Generate labeled self-play dataset (.tsv) via C++ engine")
     p_sp.add_argument("--engine", type=Path, default=_default_engine_path())
@@ -126,7 +173,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sp.add_argument("--threads", type=int, default=16)
     p_sp.add_argument("--depth", type=int, default=0)
     p_sp.add_argument("--nodes", type=int, default=2000)
-    p_sp.add_argument("--random-plies", type=int, default=8)
+    p_sp.add_argument("--random-plies", type=int, default=10)
+    p_sp.add_argument("--opening-mode", choices=["shallow", "random"], default="shallow")
+    p_sp.add_argument("--opening-margin", type=int, default=75)
+    p_sp.add_argument("--opening-depth", type=int, default=2)
+    p_sp.add_argument("--opening-temp", type=float, default=35.0)
+    p_sp.add_argument("--start-openings", type=Path, default=None)
+    p_sp.add_argument("--opening-book-prob", type=float, default=0.5)
+    p_sp.add_argument("--record-early-plies", action="store_true", default=True)
+    p_sp.add_argument("--no-record-early-plies", dest="record_early_plies", action="store_false")
+    p_sp.add_argument("--early-ply-max", type=int, default=24)
+    p_sp.add_argument("--late-sample-prob", type=float, default=1.0)
     p_sp.add_argument("--max-plies", type=int, default=220)
     p_sp.add_argument("--evaluator", type=str, default="pst")
     p_sp.add_argument("--eval-file", type=str, default="")
@@ -266,6 +323,80 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
+    if args.command == "fetch-floodgate":
+        res = fetch_floodgate_csa(
+            out_dir=args.out_dir,
+            target_games=args.games,
+            start_date=args.start_date,
+            max_days=args.max_days,
+            delay_sec=args.delay,
+        )
+        print(
+            f"[Floodgate] Checked {res['days_checked']} day(s) | downloaded={res['downloaded']} "
+            f"| skipped={res['skipped']} | total={res['total_in_dir']} in {args.out_dir}"
+        )
+        return 0
+
+    if args.command == "extract-csa-openings":
+        res = extract_csa_openings(
+            csa_paths=args.csa,
+            out_path=args.out,
+            count=args.count,
+            min_ply=args.min_ply,
+            max_ply=args.max_ply,
+            max_abs_eval=args.max_abs_eval,
+            min_game_plies=args.min_game_plies,
+            seed=args.seed,
+            arbiter_path=args.arbiter,
+        )
+        print(
+            f"[CSA Openings] Loaded {res['loaded_games']} games (valid={res['valid_games']}) "
+            f"-> wrote {res['written']} unique openings to {args.out}"
+        )
+        if args.out_eval_suite is not None:
+            sres = export_opening_eval_suite(
+                csa_paths=args.csa,
+                out_json=args.out_eval_suite,
+                max_games=args.eval_games,
+                max_ply=30,
+                min_game_plies=args.min_game_plies,
+                seed=args.seed,
+                arbiter_path=args.arbiter,
+            )
+            print(
+                f"[CSA EvalSuite] Exported {sres['exported_games']} verified games (plies 1..30) "
+                f"to {args.out_eval_suite}"
+            )
+        return 0
+
+    if args.command == "eval-opening":
+        out_json = args.out
+        if out_json is None:
+            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_json = repo_root / "experiments" / f"opening_eval_{stamp}_{args.name}.json"
+        evaluate_opening_quality(
+            suite_path=args.suite,
+            engine_path=args.engine,
+            arbiter_path=args.arbiter,
+            label=args.name,
+            engine_options=_parse_options(args.opt),
+            min_ply=args.min_ply,
+            max_ply=args.max_ply,
+            max_games=args.max_games,
+            max_positions=args.max_positions,
+            nodes=args.nodes,
+            movetime_ms=args.movetime,
+            depth=args.depth,
+            concurrency=args.concurrency,
+            referee_path=args.referee,
+            referee_options=_parse_options(args.referee_opt),
+            referee_nodes=args.referee_nodes,
+            referee_movetime_ms=args.referee_movetime,
+            referee_depth=args.referee_depth,
+            out_json=out_json,
+        )
+        return 0
+
     if args.command == "selfplay":
         args.out.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -276,11 +407,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             "--depth", str(args.depth),
             "--nodes", str(args.nodes),
             "--random-plies", str(args.random_plies),
+            "--opening-mode", str(args.opening_mode),
+            "--opening-margin", str(args.opening_margin),
+            "--opening-depth", str(args.opening_depth),
+            "--opening-temp", str(args.opening_temp),
+            "--opening-book-prob", str(args.opening_book_prob),
+            "--record-early-plies", "1" if args.record_early_plies else "0",
+            "--early-ply-max", str(args.early_ply_max),
+            "--late-sample-prob", str(args.late_sample_prob),
             "--max-plies", str(args.max_plies),
             "--evaluator", args.evaluator,
             "--out", str(args.out),
             "--seed", str(args.seed),
         ]
+        if args.start_openings:
+            cmd += ["--start-openings", str(args.start_openings)]
         if args.eval_file:
             cmd += ["--eval-file", args.eval_file]
         return subprocess.call(cmd)

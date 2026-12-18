@@ -944,4 +944,101 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
     return result;
 }
 
+std::vector<RootMoveScore> AlphaBetaSearcher::score_root_candidates(Position& pos,
+                                                                    IEvaluator& eval,
+                                                                    int depth,
+                                                                    Score margin_cp,
+                                                                    const SearchConfig& config,
+                                                                    Move pv_hint) {
+    MoveList moves;
+    generate_legal(pos, moves);
+    std::vector<RootMoveScore> candidates;
+    if (moves.empty()) return candidates;
+
+    config_ = config;
+    config_.threads = 1;
+    if (config_.hash_mb != configured_hash_mb_) {
+        configured_hash_mb_ = std::max(1, config_.hash_mb);
+        tt_.resize(static_cast<size_t>(configured_hash_mb_));
+    }
+
+    start_time_ = Clock::now();
+    hard_time_limit_ms_ = 0;
+    node_limit_ = 0;
+    external_stop_ = nullptr;
+    local_stop_.store(false, std::memory_order_relaxed);
+    shared_nodes_.store(0, std::memory_order_relaxed);
+
+    if (workers_.empty()) {
+        workers_.push_back(std::make_unique<WorkerState>());
+    }
+    WorkerState& w = *workers_[0];
+    w.prepare_for_search();
+    w.root_depth = std::max(1, depth);
+
+    if (config_.use_tt) {
+        tt_.new_search();
+    }
+    eval.on_set_position(pos);
+
+    Move tt_move = pv_hint;
+    if (tt_move.is_none() && config_.use_tt) {
+        TTEntry tte;
+        if (tt_.probe(pos.key(), tte)) {
+            tt_move = tte.move();
+        }
+    }
+
+    const Color us = pos.side_to_move();
+    std::array<int, MAX_MOVES> scores;
+    for (size_t i = 0; i < moves.size(); ++i) {
+        scores[i] = score_move(w, pos, us, moves[i], tt_move, Move::none(), 0);
+    }
+
+    const int search_depth = std::max(1, depth);
+    Score best_score = -SCORE_INFINITE;
+    StateInfo st;
+    std::vector<RootMoveScore> raw;
+    raw.reserve(moves.size());
+
+    for (size_t i = 0; i < moves.size(); ++i) {
+        pick_best(moves, scores, i);
+        const Move m = moves[i];
+
+        pos.do_move(m, st);
+        w.move_stack_[0] = m;
+        eval.on_do_move(pos, m);
+
+        Score sc = 0;
+        if (best_score == -SCORE_INFINITE) {
+            sc = -negamax(w, pos, eval, search_depth - 1, 1, -SCORE_INFINITE, SCORE_INFINITE, true);
+        } else {
+            // Moves strictly below (best_score - margin_cp) fail high in child immediately
+            const Score floor_sc = std::max<Score>(-SCORE_MATE + 16, best_score - margin_cp);
+            sc = -negamax(w, pos, eval, search_depth - 1, 1, -SCORE_INFINITE, -floor_sc + 1, true);
+        }
+
+        eval.on_undo_move(pos, m);
+        pos.undo_move(m);
+
+        if (sc > best_score) {
+            best_score = sc;
+        }
+        if (sc >= best_score - margin_cp) {
+            raw.push_back(RootMoveScore{m, sc});
+        }
+    }
+
+    const Score final_floor = std::max<Score>(-SCORE_MATE + 16, best_score - margin_cp);
+    for (const auto& item : raw) {
+        if (item.score >= final_floor) {
+            candidates.push_back(item);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const RootMoveScore& a, const RootMoveScore& b) {
+        return a.score > b.score;
+    });
+    return candidates;
+}
+
 } // namespace shogi

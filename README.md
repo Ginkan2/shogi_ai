@@ -23,7 +23,7 @@
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
-  - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（序盤ランダム手数ゆらぎ＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
+  - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（**浅い探索による最善手近傍候補サンプリング `score_root_candidates`**＋任意の実戦開始局面ミックス＋序盤局面の記録＆比率強化＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
   - `train-nnue`: 3階層仮想ファクタライザ（`W_global + W_region + W_hkp`）付きマルチスレッド C++ 疎 AdamW トレーナー（188万〜375万局面・3,350万パラメータを約8〜22秒/エポックで高速学習）による量子化融合 `.nnue`（`SHOGINN4` 形式・64MB）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力、および **USI `go mate <time|infinite>` 詰将棋探索** 対応
@@ -32,7 +32,10 @@
 ### Python 研究・対局基盤 (`tools/shogi_lab/`)
 - **プロジェクト専用 `.venv` で完結**（標準ライブラリのみで全基本機能が動作、PyTorch は任意追加で GPU 学習に対応）
 - **並列自動対局 (`match`) & 固定基準相手ガントレット (`gauntlet`):** 先後入替の2局を1組として集計する **Pentanomial 統計**・**Pentanomial GSPRT（最低ペア数下限 `min_pairs=25` 付き）**・固定基準相手（`PST` / `Gen2` / `Gen4`）との一括検証、および Git コミットハッシュ付きログ（JSON / SFEN / UTF-8 KIF）の自動保存
-- **開始局面抽出 (`extract-openings`):** 自己対局データから 12〜24手目・`|eval_cp| < 150`・1対局1局面・重複なし・C++審判検証済みの開始局面集（`data/openings/balanced_500.sfen`）を自動生成
+- **開始局面抽出 (`extract-openings` / `extract-csa-openings`) & 序盤精度評価 (`eval-opening`):**
+  - 実戦 Floodgate CSA 棋譜パーサ（`csa_parser.py`）＆取得ツール（`fetch-floodgate`）
+  - 実戦1〜30手目の **Top-1 / Master-Set 一致率** および **外部 USI 審判（やねうら王＋水匠等 `--referee`）による cp 損失計測** に対応
+  - 評価用実戦500開始局面集（`data/openings/floodgate_500.sfen`）および自然序盤自己対局500局面集（`data/openings/natural_500.sfen`）を C++ 審判検証・重複排除して自動生成
 - **ベンチマーク (`bench`):** 序盤・中盤・終盤・詰み/戦術局面での NPS・平均深さ・seldepth・正答率計測および過去結果との差分比較
 - **自己対局・NNUE 学習 (`selfplay` / `train-nnue`):** C++ 高速 CPU バックエンド（`--backend cpp`）と PyTorch GPU バックエンド（`--backend torch`）を統一インターフェースで切替可能
 - **CUI 対局 (`play`):** ターミナル上で手軽に AI と対局可能
@@ -53,14 +56,14 @@ shogi_ai/
 │   │   ├── learn/              # trainer (selfplay / NNUE training)
 │   │   └── usi/                # usi_engine
 │   ├── src/                    # 各モジュール実装・main.cpp
-│   └── tests/                  # GoogleTest 単体テスト (38テスト全合格)
+│   └── tests/                  # GoogleTest 単体テスト (39テスト全合格)
 ├── tools/
-│   ├── shogi_lab/              # Python USI / 自動対局 / Pentanomial SPRT / ガントレット / 開始局面抽出 / ベンチ / KIF / CUI
-│   └── tests/                  # Python 統計・開始局面抽出テスト (unittest)
+│   ├── shogi_lab/              # Python USI / 自動対局 / Pentanomial SPRT / ガントレット / CSA・序盤評価 / ベンチ / KIF / CUI
+│   └── tests/                  # Python 統計・CSA・序盤評価テスト (unittest 7テスト全合格)
 ├── data/
 │   ├── anchors.json            # 固定基準相手定義 (PST / Gen2 / Gen4)
-│   ├── openings/               # 重複なし500局面集 (balanced_500.sfen) & 12戦型基本集 (basic_openings.sfen)
-│   ├── suites/                 # ベンチマーク・戦術テスト集 (bench_positions.json)
+│   ├── openings/               # 実戦Floodgate500局面 (floodgate_500.sfen) / 自然自己対局500局面 (natural_500.sfen) / 旧ランダム500局面 (balanced_500.sfen)
+│   ├── suites/                 # ベンチマーク・戦術集 (bench_positions.json) & 実戦序盤評価集 (floodgate_opening_eval.json)
 │   └── weights/                # 学習済み .nnue 重み配置先（git 管理外）
 └── experiments/                # 自動対局ログ・棋譜・自己対局データ・ベンチ結果（git 管理外）
 ```
@@ -118,25 +121,28 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 ### 自己対局データ生成 → NNUE 学習 → 自動対局評価
 
 ```bash
-# 1. 20スレッド C++ 自己対局で教師データ生成（10,000局 ≒ 約53.6万局面を約2.3分で生成）
+# 1. 自然序盤（浅い探索候補サンプリング＋実戦開始局面ミックス＋序盤記録強化）で自己対局データ生成
 .venv/bin/python -m shogi_lab selfplay \
-  --games 10000 --threads 20 --nodes 5000 --evaluator pst \
-  --out experiments/selfplay_10k.tsv
+  --games 18000 --threads 22 --nodes 10000 --opening-mode shallow \
+  --opening-margin 55 --opening-depth 3 --opening-temp 30 \
+  --record-early-plies --early-ply-max 28 --late-sample-prob 0.70 \
+  --evaluator nnue --eval-file data/weights/shogi_v9_halfkp.nnue \
+  --out experiments/selfplay_gen7_natural_18k.tsv
 
-# 2. King-Bucketed 量子化 NNUE の学習と SHOGINN3 書き出し（GPU 利用時は --backend torch）
+# 2. HalfKP 量子化 NNUE の学習と SHOGINN4 書き出し（GPU 利用時は --backend torch）
 .venv/bin/python -m shogi_lab train-nnue \
-  --backend cpp --data experiments/selfplay_10k.tsv \
-  --out data/weights/shogi_v3_kb.nnue --epochs 2 --threads 8 --lr 0.001 --wd 0.05 --lambda 0.0
+  --backend cpp --data experiments/selfplay_gen7_natural_18k.tsv \
+  --out data/weights/shogi_v10_halfkp.nnue --epochs 3 --threads 12 --lr 0.0009 --wd 0.06 --lambda 0.08
 
-# 3. 固定基準相手（PST / Gen2 / Gen4）に対する Pentanomial ガントレット検証（500局面集・ログ自動保存）
+# 3. 実戦 Floodgate 1〜30手目での序盤精度評価（外部 USI 審判による cp 損失計測は --referee <YaneuraOu> を追加）
+.venv/bin/python -m shogi_lab eval-opening \
+  --suite data/suites/floodgate_opening_eval.json --name HalfKP_v10 \
+  --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v10_halfkp.nnue --nodes 15000
+
+# 4. 実戦開始局面集 (floodgate_500.sfen) で固定基準相手に対する Pentanomial ガントレット検証
 .venv/bin/python -m shogi_lab gauntlet \
-  --name HalfKP_v9 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v9_halfkp.nnue \
-  --openings data/openings/balanced_500.sfen --games 200 --movetime 100 --concurrency 12
-
-# 4. 自己対局データから重複なしバランス開始局面集を再抽出する場合
-.venv/bin/python -m shogi_lab extract-openings \
-  --data experiments/selfplay_gen4_15k.tsv experiments/selfplay_gen5_hkp_15k.tsv \
-  --out data/openings/balanced_500.sfen --count 500 --min-ply 12 --max-ply 24 --max-abs-eval 150
+  --name HalfKP_v10 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v10_halfkp.nnue \
+  --openings data/openings/floodgate_500.sfen --games 200 --movetime 100 --concurrency 12
 ```
 
 ### ベンチマーク（NPS・深さ・戦術正答率）
@@ -160,9 +166,29 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `AlphaBeta`（1T / 8T / 16T）+ 旧 `SHOGINN3` (`shogi_v6_gen4.nnue`): **3.02M / 16.95M / 21.84M NPS**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
   - **`df-pn` 詰みソルバ (`go mate`):** 7手詰みを **< 1ms（792ノード）**、13手詰み（二枚飛車追い詰め）を **9ms（9,406ノード / 約 1.04M NPS）** で完全証明
+- **序盤精度評価（実戦 Floodgate 120局・1〜30手目 1,000局面・15,000ノード・学習非重複）:**
+  - 評価データ：`data/suites/floodgate_opening_eval.json`（2025年12月 Floodgate 棋譜から抽出）
+
+  | モデル | 学習序盤方式 | Overall Exact Top-1 | Master-Set | 1〜10手目 | 21〜30手目 | 保存ログ |
+  | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+  | `Anchor_PST` | 手動PSQT | 19.8% | 22.0% | 8.3% | 29.1% | `experiments/opening_eval_baseline_Anchor_PST.json` |
+  | `Anchor_Gen4` (`v6`) | 従来ランダム開始 | 28.6% | 37.7% | 27.5% | 33.1% | `experiments/opening_eval_baseline_Anchor_Gen4.json` |
+  | `HalfKP_v9` (Gen6) | 従来ランダム開始 | 29.1% | 38.0% | 29.2% | 31.6% | `experiments/opening_eval_baseline_HalfKP_v9.json` |
+  | **`HalfKP_v10` (Gen7, 3.01M)** | **自然序盤 (浅い探索+実戦)** | **30.1%** | 37.9% | **31.4%** | **33.4%** | `experiments/opening_eval_HalfKP_v10_3.01M.json` |
+  | `HalfKP_v10_2.31M` (Gen5–7) | 自然序盤（高比率） | **31.7%** | **40.1%** | **33.1%** | **34.1%** | `experiments/opening_eval_HalfKP_v10_2.31M.json` |
+
 - **強さ検証（公式 Pentanomial 固定基準ガントレット・全ログ `experiments/` 保存済み）:**
-  - 条件: `data/openings/balanced_500.sfen`（重複なし100〜200開始局面×先後入替＝各200〜400局）・1手100ms・1T・先後ペア5値集計（Pentanomial）
-  - 固定基準相手（`data/anchors.json`）: `Anchor_PST`（Phase 3 PST）、`Anchor_Gen2`（`shogi_v4_gen2.nnue`）、`Anchor_Gen4`（`shogi_v6_gen4.nnue`）
+  - **実戦 Floodgate 500局面集（`data/openings/floodgate_500.sfen`、2025年12月・学習非重複・1手100ms・1T）:**
+
+  | 評価対象モデル | vs `Anchor_PST` (200局) | vs `Anchor_Gen2` (200局) | vs `Anchor_Gen4` (200–400局) | 保存ログ |
+  | :--- | :--- | :--- | :--- | :--- |
+  | `HalfKP_v9`（従来ランダム開始） | — | — | **59.2%** (`+65.0 ± 45.6`, 200局) `Penta=[13,1,53,2,31]` | `experiments/gauntlet_floodgate_HalfKP_v9_vs_gen4/` |
+  | **`HalfKP_v10` (`shogi_v10_halfkp.nnue`, 自然序盤Gen7)** | **91.0%** (`+401.9 ± 101.6`) `Penta=[3,0,11,2,84]` | **84.0%** (`+288.1 ± 63.4`) `Penta=[1,0,30,0,69]` | **68.8%** (`+137.0 ± 35.6`, **400局**) `Penta=[17,0,89,4,90]` | `experiments/gauntlet_floodgate_HalfKP_v10/`, `experiments/gauntlet_floodgate_HalfKP_v10_vs_gen4/` |
+
+  - 直接比較（`floodgate_500.sfen` / 200局・100ペア）:
+    - **`HalfKP_v10` vs `HalfKP_v9`**（自然序盤Gen7 vs ランダム開始Gen6）: **55.8%** (`+40.1 ± 47.3`, `Penta=[18,1,50,2,29]`) — `experiments/match_official_floodgate_HalfKP_v10_vs_v9/`
+
+  - **従来ランダム開始500局面集（`data/openings/balanced_500.sfen`・1手100ms・1T・過去比較用）:**
 
   | 評価対象モデル | vs `Anchor_PST` (200局) | vs `Anchor_Gen2` (200局) | vs `Anchor_Gen4` (200–400局) | 保存ログ |
   | :--- | :--- | :--- | :--- | :--- |
@@ -170,7 +196,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   | **`HalfKP_v8` (`shogi_v8_halfkp.nnue`, `SHOGINN4`)** | **80.0%** (`+240.8 ± 61.5`) `Penta=[4,0,32,0,64]` | **75.2%** (`+193.2 ± 53.0`) `Penta=[4,0,41,1,54]` | **54.8%** (`+33.1 ± 41.6`, 200局) `Penta=[14,0,62,1,23]` | `experiments/gauntlet_official_HalfKP_v8/` |
   | **`HalfKP_v9` (`shogi_v9_halfkp.nnue`, `SHOGINN4`, 3.75M)** | **88.5%** (`+354.5 ± 77.7`) `Penta=[1,0,21,0,78]` | **78.0%** (`+219.9 ± 57.7`) `Penta=[4,0,36,0,60]` | **65.8%** (`+113.3 ± 36.5`, **400局**) `Penta=[24,2,85,2,87]` | `experiments/gauntlet_official_HalfKP_v9/`, `experiments/gauntlet_official_HalfKP_v9_vs_gen4/` |
 
-  - 直接比較（Pentanomial・各200局・ログ保存済み）:
+  - 直接比較（`balanced_500.sfen` / 各200局・ログ保存済み）:
     - `HalfKP_v9` vs `HalfKP_v8`（Gen6 vs Gen5）: **55.0%** (`+34.9 ± 47.7`, `Penta=[19,1,50,1,29]`) — `experiments/match_official_HalfKP_v9_vs_v8/`
     - `UseSearchV2=true` vs `false`（Search v2 アブレーション）: **51.5%** (`+10.4 ± 46.5`, `Penta=[21,2,51,2,24]`) — `experiments/match_official_SearchV2_tuned_ablation/`
 

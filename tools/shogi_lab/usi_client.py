@@ -71,9 +71,15 @@ def parse_info_line(line: str) -> UsiInfo:
 class UsiEngineClient:
     """Manages a single USI engine subprocess."""
 
-    def __init__(self, engine_path: str | Path, options: Optional[Dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        engine_path: str | Path,
+        options: Optional[Dict[str, str]] = None,
+        cwd: Optional[str | Path] = None,
+    ) -> None:
         self.engine_path = str(engine_path)
         self.options = dict(options or {})
+        self.cwd = str(cwd) if cwd is not None else str(Path(self.engine_path).resolve().parent)
         self.engine_name: str = Path(self.engine_path).name
         self.proc: Optional[subprocess.Popen[str]] = None
 
@@ -83,6 +89,7 @@ class UsiEngineClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            cwd=self.cwd,
             text=True,
             bufsize=1,
         )

@@ -1,6 +1,6 @@
 {
   "description": "Fixed anchor opponents for reproducible non-chained strength evaluation.",
-  "default_openings": "data/openings/balanced_500.sfen",
+  "default_openings": "data/openings/floodgate_500.sfen",
   "anchors": [
     {
       "id": "pst",

@@ -12,6 +12,11 @@
 
 namespace shogi {
 
+struct RootMoveScore {
+    Move move = Move::none();
+    Score score = -SCORE_INFINITE;
+};
+
 // Full-featured iterative-deepening Lazy SMP Alpha-Beta searcher with lockless 4-way TT,
 // Quiescence Search, PVS, Null Move Pruning, SEE, 1-ply mate, RFP, Razoring, Futility,
 // LMP, LMR, Aspiration Windows, Killer Moves, and History Heuristic.
@@ -28,6 +33,15 @@ public:
                         const SearchConfig& config,
                         const std::atomic<bool>& stop_flag,
                         const InfoCallback& on_info) override;
+
+    // Score all legal root moves at shallow `depth` and return those within `margin_cp` of best.
+    // Moves below (best_score - margin_cp) fail low early via alpha cutoff for fast natural opening sampling.
+    std::vector<RootMoveScore> score_root_candidates(Position& pos,
+                                                     IEvaluator& eval,
+                                                     int depth,
+                                                     Score margin_cp,
+                                                     const SearchConfig& config,
+                                                     Move pv_hint = Move::none());
 
 private:
     using Clock = std::chrono::steady_clock;

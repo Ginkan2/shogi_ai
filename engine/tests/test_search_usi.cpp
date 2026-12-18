@@ -6,6 +6,7 @@
 #include "shogi/eval/material.hpp"
 #include "shogi/eval/nnue.hpp"
 #include "shogi/eval/pst.hpp"
+#include "shogi/search/alphabeta_searcher.hpp"
 #include "shogi/search/searcher.hpp"
 #include "shogi/search/tt.hpp"
 #include "shogi/usi/usi_engine.hpp"
@@ -558,4 +559,33 @@ TEST(SearcherTest, LazySmpMultiThreadSearchScalesAndStaysConsistent) {
     // 8 threads should search significantly more total nodes than 1 thread in the same time
     EXPECT_GT(r8.nodes, r1.nodes * 2);
 }
+
+TEST(SearcherTest, ScoreRootCandidatesFiltersBlundersAndKeepsTopMargin) {
+    AlphaBetaSearcher searcher;
+    auto eval = create_evaluator("pst");
+    SearchConfig cfg;
+    cfg.hash_mb = 16;
+
+    // 1) Startpos: should return multiple natural opening moves within 75cp, sorted descending
+    Position pos;
+    StateInfo st;
+    ASSERT_TRUE(pos.set_startpos(st));
+    const auto start_cands = searcher.score_root_candidates(pos, *eval, 2, 75, cfg);
+    ASSERT_GT(start_cands.size(), 3U);
+    for (size_t i = 0; i < start_cands.size(); ++i) {
+        EXPECT_TRUE(is_legal_move(pos, start_cands[i].move));
+        if (i > 0) {
+            EXPECT_GE(start_cands[i - 1].score, start_cands[i].score);
+        }
+        EXPECT_GE(start_cands[i].score, start_cands[0].score - 75);
+    }
+
+    // 2) Free rook capture: non-capturing moves must be pruned outside 75cp margin
+    ASSERT_TRUE(pos.set_sfen("4k4/9/9/9/4r4/9/4R4/9/4K4 b - 1", st));
+    const auto cap_cands = searcher.score_root_candidates(pos, *eval, 2, 75, cfg);
+    ASSERT_FALSE(cap_cands.empty());
+    EXPECT_EQ(cap_cands[0].move.to_usi(), "5g5e");
+    EXPECT_EQ(cap_cands.size(), 1U);
+}
+
 

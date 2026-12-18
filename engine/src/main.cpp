@@ -150,6 +150,15 @@ int main(int argc, char* argv[]) {
             else if (k == "--depth") cfg.depth = std::stoi(v);
             else if (k == "--nodes") cfg.nodes = std::stoull(v);
             else if (k == "--random-plies") cfg.random_plies = std::stoi(v);
+            else if (k == "--opening-mode") cfg.opening_mode = v;
+            else if (k == "--opening-margin") cfg.opening_margin_cp = std::stoi(v);
+            else if (k == "--opening-depth") cfg.opening_depth = std::stoi(v);
+            else if (k == "--opening-temp") cfg.opening_temp = std::stof(v);
+            else if (k == "--start-openings") cfg.start_openings_path = v;
+            else if (k == "--opening-book-prob") cfg.opening_book_prob = std::stof(v);
+            else if (k == "--record-early-plies") cfg.record_early_plies = (v != "0" && v != "false");
+            else if (k == "--early-ply-max") cfg.early_ply_max = std::stoi(v);
+            else if (k == "--late-sample-prob") cfg.late_sample_prob = std::stof(v);
             else if (k == "--max-plies") cfg.max_plies = std::stoi(v);
             else if (k == "--evaluator") cfg.evaluator_name = v;
             else if (k == "--eval-file") cfg.eval_file = v;

@@ -10,7 +10,16 @@ struct SelfPlayConfig {
     int threads = 8;
     int depth = 0;
     uint64_t nodes = 2000;
-    int random_plies = 8;
+    int random_plies = 10;                 // Opening exploration plies (varies around random_plies)
+    std::string opening_mode = "shallow";  // "shallow" (natural top-margin) or "random" (legacy uniform)
+    int opening_margin_cp = 75;            // Candidate moves within [best - margin_cp, best]
+    int opening_depth = 2;                 // Shallow search depth for scoring opening candidates
+    float opening_temp = 35.0f;            // Softmax temperature (cp); <= 0 uses uniform over eligible moves
+    std::string start_openings_path;       // Optional SFEN book (e.g. Floodgate real openings)
+    float opening_book_prob = 0.5f;        // Probability to start a game from start_openings_path
+    bool record_early_plies = true;        // Record full-search labels during opening exploration plies
+    int early_ply_max = 24;                // 1-based ply threshold always kept at 100%
+    float late_sample_prob = 1.0f;         // Keep probability for quiet samples after early_ply_max (0..1)
     int max_plies = 220;
     std::string evaluator_name = "pst";
     std::string eval_file;
