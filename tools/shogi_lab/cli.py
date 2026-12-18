@@ -203,6 +203,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_bk.add_argument("--min-avg-eval", type=int, default=-120)
     p_bk.add_argument("--min-game-plies", type=int, default=50)
     p_bk.add_argument("--max-moves-per-pos", type=int, default=4)
+    p_bk.add_argument("--concurrency", type=int, default=16)
     p_bk.add_argument("--arbiter", type=Path, default=_default_engine_path())
 
     # --- train-nnue subcommand ---
@@ -456,6 +457,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             min_avg_eval=args.min_avg_eval,
             min_game_plies=args.min_game_plies,
             max_moves_per_pos=args.max_moves_per_pos,
+            concurrency=args.concurrency,
         )
         print(
             f"[Book] Loaded {res['loaded_games']} games (valid={res['valid_games']}) -> "
