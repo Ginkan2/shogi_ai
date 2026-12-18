@@ -70,7 +70,7 @@ void AlphaBetaSearcher::clear() {
 }
 
 int AlphaBetaSearcher::score_move(const WorkerState& w, const Position& pos, Color us,
-                                  Move m, Move tt_move, int ply) const {
+                                  Move m, Move tt_move, Move countermove, int ply) const {
     if (!tt_move.is_none() && m == tt_move) {
         return 2000000;
     }
@@ -90,10 +90,15 @@ int AlphaBetaSearcher::score_move(const WorkerState& w, const Position& pos, Col
         if (m == w.killers_[ply][0]) return 800000;
         if (m == w.killers_[ply][1]) return 790000;
     }
+    if (config_.use_search_v2 && !countermove.is_none() && m == countermove) {
+        return 780000;
+    }
     return w.history_[us][history_from_index(m)][m.to()];
 }
 
-void AlphaBetaSearcher::update_quiet_heuristics(WorkerState& w, Color us, Move m, int depth, int ply) {
+void AlphaBetaSearcher::update_quiet_heuristics(WorkerState& w, Color us, Move m, Move prev_move,
+                                                const Move* quiets_tried, int quiets_count,
+                                                int depth, int ply) {
     if (m.is_capture() || m.is_promote()) return;
 
     if (ply < MAX_PLY && w.killers_[ply][0] != m) {
@@ -101,11 +106,29 @@ void AlphaBetaSearcher::update_quiet_heuristics(WorkerState& w, Color us, Move m
         w.killers_[ply][0] = m;
     }
 
-    const size_t fi = history_from_index(m);
-    const Square to = m.to();
-    int32_t& h = w.history_[us][fi][to];
+    if (config_.use_search_v2 && !prev_move.is_none()) {
+        w.countermoves_[prev_move.moved_piece()][prev_move.to()] = m;
+    }
+
+    auto apply_hist = [&](Move qm, int32_t delta) {
+        const size_t fi = history_from_index(qm);
+        const Square to = qm.to();
+        int32_t& h = w.history_[us][fi][to];
+        h += delta - (h * std::abs(delta)) / 32768;
+    };
+
     const int32_t bonus = std::min(depth * depth * 16, 4096);
-    h += bonus - (h * bonus) / 32768;
+    apply_hist(m, bonus);
+
+    // History malus: penalize quiet moves tried earlier in this node that failed to cause a cutoff
+    if (config_.use_search_v2 && quiets_tried != nullptr) {
+        const int32_t malus = -bonus;
+        for (int k = 0; k < quiets_count; ++k) {
+            if (quiets_tried[k] != m) {
+                apply_hist(quiets_tried[k], malus);
+            }
+        }
+    }
 }
 
 int64_t AlphaBetaSearcher::elapsed_ms() const {
@@ -234,7 +257,7 @@ Score AlphaBetaSearcher::qsearch(WorkerState& w, Position& pos, IEvaluator& eval
     std::array<int, MAX_MOVES> scores;
     const Color us = pos.side_to_move();
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(w, pos, us, moves[i], Move::none(), ply);
+        scores[i] = score_move(w, pos, us, moves[i], Move::none(), Move::none(), ply);
     }
 
     StateInfo st;
@@ -277,7 +300,8 @@ Score AlphaBetaSearcher::qsearch(WorkerState& w, Position& pos, IEvaluator& eval
 }
 
 Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval, int depth, int ply,
-                                 Score alpha, Score beta, bool allow_null, Move root_pv_hint) {
+                                 Score alpha, Score beta, bool allow_null, Move root_pv_hint,
+                                 Move excluded_move) {
     w.pv_len_[ply] = 0;
 
     if (ply > w.seldepth) {
@@ -286,6 +310,7 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
 
     const bool is_root = (ply == 0);
     const bool is_pv = (beta - alpha > 1);
+    const bool in_singular = !excluded_move.is_none();
 
     // 1. Repetition check at non-root nodes
     if (!is_root) {
@@ -332,14 +357,17 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     // 3. Lockless 4-way Transposition Table probe
     const Key pos_key = pos.key();
     Move tt_move = root_pv_hint;
-    if (config_.use_tt) {
-        TTEntry tte;
+    bool tt_hit = false;
+    TTEntry tte{};
+    Score tt_score = 0;
+    if (config_.use_tt && !in_singular) {
         if (tt_.probe(pos_key, tte)) {
+            tt_hit = true;
+            tt_score = score_from_tt(tte.score, ply);
             if (tt_move.is_none()) {
                 tt_move = tte.move();
             }
             if (!is_pv && tte.depth >= depth) {
-                const Score tt_score = score_from_tt(tte.score, ply);
                 const TTBound bound = tte.bound();
                 if (bound == BOUND_EXACT) {
                     return tt_score;
@@ -358,7 +386,7 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     ++w.unflushed_nodes;
 
     // 4. Fast 1-ply mate check
-    if (config_.use_mate1ply && !is_root && !in_check && depth <= 3) {
+    if (config_.use_mate1ply && !is_root && !in_check && !in_singular && depth <= 3) {
         const Move mate_move = find_mate_in_1(pos);
         if (!mate_move.is_none()) {
             const Score mate_score = SCORE_MATE - ply - 1;
@@ -372,7 +400,7 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     }
 
     // 4-ext. Optional shallow 3-ply mate check
-    if (config_.use_mate3ply && !is_root && !in_check && (depth == 2 || depth == 3)) {
+    if (config_.use_mate3ply && !is_root && !in_check && !in_singular && (depth == 2 || depth == 3)) {
         const Move mate3 = find_mate_in_3(pos, false);
         if (!mate3.is_none()) {
             const Score mate_score = SCORE_MATE - ply - 3;
@@ -385,14 +413,27 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
         }
     }
 
+    // Internal Iterative Reductions (IIR): reduce depth when no TT move guides ordering
+    if (config_.use_search_v2 && !in_check && !in_singular && depth >= 5 && tt_move.is_none()) {
+        --depth;
+    }
+
     Score static_eval = -SCORE_INFINITE;
-    const bool can_prune = (!is_pv && !in_check && !is_root);
+    bool improving = false;
+    const bool can_prune = (!is_pv && !in_check && !is_root && !in_singular);
+
     if (can_prune) {
         static_eval = eval.evaluate(pos);
+        w.eval_stack_[ply] = static_eval;
+        if (config_.use_search_v2 && ply >= 2 && w.eval_stack_[ply - 2] != SCORE_INFINITE) {
+            improving = (static_eval > w.eval_stack_[ply - 2]);
+        }
 
-        // 4a. Reverse Futility Pruning
+        // 4a. Reverse Futility Pruning (Shogi-safe margins; wider when improving)
         if (config_.use_futility && depth <= 5 && beta < SCORE_MATE_IN_MAX_PLY) {
-            const Score rfp_margin = 120 * depth;
+            const Score rfp_margin = config_.use_search_v2
+                                         ? (120 * depth + (improving ? 30 : 0))
+                                         : (120 * depth);
             if (static_eval - rfp_margin >= beta) {
                 return static_eval - rfp_margin;
             }
@@ -408,11 +449,14 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
             }
         }
 
-        // 4c. Null Move Pruning
+        // 4c. Null Move Pruning (Shogi-safe adaptive R)
         if (config_.use_null_move && allow_null && depth >= 3
             && beta < SCORE_MATE_IN_MAX_PLY && static_eval >= beta) {
-            const int R = 2 + depth / 6;
+            const int R = config_.use_search_v2
+                              ? (2 + depth / 5 + std::min<int>((static_eval - beta) / 400, 2))
+                              : (2 + depth / 6);
             StateInfo null_st;
+            w.move_stack_[ply] = Move::none();
             pos.do_null_move(null_st);
             const Score null_score = -negamax(w, pos, eval, depth - 1 - R, ply + 1,
                                               -beta, -beta + 1, false);
@@ -423,6 +467,8 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
                 return beta;
             }
         }
+    } else {
+        w.eval_stack_[ply] = SCORE_INFINITE;
     }
 
     // 5. Generate & order legal moves
@@ -430,13 +476,40 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     generate_legal(pos, moves);
 
     if (moves.empty()) {
-        return -SCORE_MATE + ply;
+        return in_singular ? alpha : (-SCORE_MATE + ply);
+    }
+
+    // One-reply extension: when in check with exactly 1 legal evasion (branching factor = 1), extend +1
+    const int evasion_ext = (config_.use_search_v2 && in_check && !in_singular
+                             && moves.size() == 1 && ply < 2 * w.root_depth && ply < MAX_PLY - 4)
+                                ? 1
+                                : 0;
+
+    // Singular Extension: if TT move appears strictly better than all alternatives, extend it by +1 ply
+    int tt_singular_ext = 0;
+    if (config_.use_search_v2 && !is_root && !in_singular && evasion_ext == 0
+        && moves.size() > 1 && depth >= 8 && tt_hit && !tt_move.is_none()
+        && tte.depth >= depth - 3 && tte.bound() != BOUND_UPPER
+        && !is_mate_score(tt_score) && ply < 2 * w.root_depth && ply < MAX_PLY - 4) {
+        const Score singular_beta = std::max<Score>(-SCORE_MATE_IN_MAX_PLY + 1, tt_score - 3 * depth);
+        const int se_depth = (depth - 1) / 2;
+        const Score se_score = negamax(w, pos, eval, se_depth, ply,
+                                       singular_beta - 1, singular_beta, false, Move::none(), tt_move);
+        if (w.aborted) return 0;
+        if (se_score < singular_beta) {
+            tt_singular_ext = 1;
+        }
     }
 
     const Color us = pos.side_to_move();
+    const Move prev_move = (ply > 0) ? w.move_stack_[ply - 1] : Move::none();
+    const Move countermove = (config_.use_search_v2 && !prev_move.is_none())
+                                 ? w.countermoves_[prev_move.moved_piece()][prev_move.to()]
+                                 : Move::none();
+
     std::array<int, MAX_MOVES> scores;
     for (size_t i = 0; i < moves.size(); ++i) {
-        scores[i] = score_move(w, pos, us, moves[i], tt_move, ply);
+        scores[i] = score_move(w, pos, us, moves[i], tt_move, countermove, ply);
     }
 
     const Score orig_alpha = alpha;
@@ -444,13 +517,19 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     Move best_move = Move::none();
     StateInfo st;
     int quiet_searched = 0;
+    Move quiets_tried[64];
+    int quiets_tried_cnt = 0;
+    int moves_searched = 0;
 
     for (size_t i = 0; i < moves.size(); ++i) {
         pick_best(moves, scores, i);
         const Move m = moves[i];
+        if (m == excluded_move) {
+            continue;
+        }
         const bool is_quiet = !m.is_capture() && !m.is_promote();
 
-        if (can_prune && config_.use_see && i > 0 && depth <= 4
+        if (can_prune && config_.use_see && moves_searched > 0 && depth <= 4
             && m.is_capture() && !m.is_promote() && best_score > -SCORE_MATE_IN_MAX_PLY) {
             if (!pos.see_ge(m, -120 * depth)) {
                 continue;
@@ -460,10 +539,11 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
         pos.do_move(m, st);
         const bool gives_check = pos.in_check();
 
-        if (can_prune && config_.use_futility && i > 0 && is_quiet && !gives_check
+        if (can_prune && config_.use_futility && moves_searched > 0 && is_quiet && !gives_check
             && depth <= 3 && best_score > -SCORE_MATE_IN_MAX_PLY) {
             const int lmp_limit = 6 + depth * depth * 3;
-            if (quiet_searched >= lmp_limit || static_eval + 140 * depth <= alpha) {
+            const Score fut_margin = 140 * depth;
+            if (quiet_searched >= lmp_limit || static_eval + fut_margin <= alpha) {
                 pos.undo_move(m);
                 continue;
             }
@@ -471,42 +551,57 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
 
         if (is_quiet) {
             ++quiet_searched;
+            if (quiets_tried_cnt < 64) {
+                quiets_tried[quiets_tried_cnt++] = m;
+            }
         }
 
+        w.move_stack_[ply] = m;
         eval.on_do_move(pos, m);
 
+        const int move_ext = evasion_ext + ((m == tt_move) ? tt_singular_ext : 0);
+        const int new_depth = depth - 1 + move_ext;
         Score score = 0;
 
-        if (i == 0 || !config_.use_pvs) {
-            score = -negamax(w, pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
+        if (moves_searched == 0 || !config_.use_pvs) {
+            score = -negamax(w, pos, eval, new_depth, ply + 1, -beta, -alpha, true);
         } else {
             int reduction = 0;
-            if (config_.use_lmr && depth >= 3 && i >= 3
-                && !in_check && !gives_check
+            if (config_.use_lmr && depth >= 3 && moves_searched >= 3
+                && !in_check && !gives_check && move_ext == 0
                 && !m.is_capture() && !m.is_promote()) {
-                reduction = lmr_table_[std::min(depth, 63)][std::min<int>(static_cast<int>(i), 63)];
+                reduction = lmr_table_[std::min(depth, 63)][std::min<int>(moves_searched, 63)];
                 if (is_pv) {
                     reduction = std::max(0, reduction - 1);
                 }
-                if (ply < MAX_PLY && (m == w.killers_[ply][0] || m == w.killers_[ply][1])) {
+                if (config_.use_search_v2) {
+                    if (!improving && depth >= 4) {
+                        ++reduction;
+                    }
+                    const int32_t hist = w.history_[us][history_from_index(m)][m.to()];
+                    reduction -= hist / 8192;
+                }
+                if (ply < MAX_PLY && (m == w.killers_[ply][0] || m == w.killers_[ply][1]
+                                      || (config_.use_search_v2 && m == countermove))) {
                     reduction = std::max(0, reduction - 1);
                 }
-                reduction = std::min(reduction, depth - 2);
+                reduction = std::clamp(reduction, 0, std::max(0, new_depth - 1));
             }
 
-            score = -negamax(w, pos, eval, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, true);
+            score = -negamax(w, pos, eval, new_depth - reduction, ply + 1, -alpha - 1, -alpha, true);
 
             if (!w.aborted && reduction > 0 && score > alpha) {
-                score = -negamax(w, pos, eval, depth - 1, ply + 1, -alpha - 1, -alpha, true);
+                score = -negamax(w, pos, eval, new_depth, ply + 1, -alpha - 1, -alpha, true);
             }
 
             if (!w.aborted && is_pv && score > alpha && score < beta) {
-                score = -negamax(w, pos, eval, depth - 1, ply + 1, -beta, -alpha, true);
+                score = -negamax(w, pos, eval, new_depth, ply + 1, -beta, -alpha, true);
             }
         }
 
         eval.on_undo_move(pos, m);
         pos.undo_move(m);
+        ++moves_searched;
 
         if (w.aborted) return 0;
 
@@ -517,15 +612,19 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
             if (score > alpha) {
                 alpha = score;
 
-                w.pv_table_[ply][0] = m;
-                const int child_len = w.pv_len_[ply + 1];
-                for (int j = 0; j < child_len && j + 1 < MAX_PLY; ++j) {
-                    w.pv_table_[ply][j + 1] = w.pv_table_[ply + 1][j];
+                if (!in_singular) {
+                    w.pv_table_[ply][0] = m;
+                    const int child_len = w.pv_len_[ply + 1];
+                    for (int j = 0; j < child_len && j + 1 < MAX_PLY; ++j) {
+                        w.pv_table_[ply][j + 1] = w.pv_table_[ply + 1][j];
+                    }
+                    w.pv_len_[ply] = std::min(child_len + 1, MAX_PLY - 1);
                 }
-                w.pv_len_[ply] = std::min(child_len + 1, MAX_PLY - 1);
 
                 if (alpha >= beta) {
-                    update_quiet_heuristics(w, us, m, depth, ply);
+                    if (!in_singular) {
+                        update_quiet_heuristics(w, us, m, prev_move, quiets_tried, quiets_tried_cnt, depth, ply);
+                    }
                     break;
                 }
             }
@@ -533,7 +632,7 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
     }
 
     // 6. Store in lockless 4-way TT
-    if (config_.use_tt && !w.aborted) {
+    if (config_.use_tt && !in_singular && !w.aborted) {
         TTBound bound = BOUND_EXACT;
         if (best_score <= orig_alpha) {
             bound = BOUND_UPPER;
@@ -690,6 +789,7 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
                     if (d > 3 && ((d + tid) % 3 == 0)) continue;
 
                     w.seldepth = 0;
+                    w.root_depth = d;
                     Score score = 0;
                     if (d >= 4 && !is_mate_score(prev_score)) {
                         Score delta = 45 + (tid % 4) * 15;
@@ -742,6 +842,7 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
 
     for (int d = 1; d <= target_depth; ++d) {
         main_w.seldepth = 0;
+        main_w.root_depth = d;
         Score score = 0;
 
         if (d >= 4 && !is_mate_score(prev_score)) {

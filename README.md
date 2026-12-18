@@ -19,12 +19,12 @@
   - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
   - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（HalfKP + 敵玉 Dual-Perspective Material-Residual NNUE `SHOGINN4`：`81玉位置 × 1,615 -> 256x2 -> 32 -> 32 -> 1`、Lazy Accumulator 遅延差分更新＋4行並列 `int8` AVX-VNNI `_mm256_dpbusd_epi32` 推論、旧 `SHOGINN3` 形式とも完全後方互換）**
 - **疎結合な探索部 (`search/`):**
-  - `alphabeta`（**Lazy SMP マルチスレッド探索**・ロックレス XOR 検証 4-way 64B 置換表・**ルート専用 `df-pn` 長手数詰みソルバ**・1手/3手詰み判定・高速王手生成 `generate_checks`・反復深化・Aspiration Windows・静止探索＋SEE・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
+  - `alphabeta`（**Lazy SMP マルチスレッド探索**・ロックレス XOR 検証 4-way 64B 置換表・**ルート専用 `df-pn` 長手数詰みソルバ**・1手/3手詰み判定・高速王手生成 `generate_checks`・反復深化・Aspiration Windows・静止探索＋SEE・PVS・適応 Null Move Pruning・RFP・Razoring・Futility・LMP・履歴連動 LMR・Countermove・History Malus/Gravity・`improving` フラグ・IIR・Singular Extension・一手応手延長 — 全手法を USI `setoption` で個別 ON/OFF 可能）
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
   - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（序盤ランダム手数ゆらぎ＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
-  - `train-nnue`: 3階層仮想ファクタライザ（`W_global + W_region + W_hkp`）付きマルチスレッド C++ 疎 AdamW トレーナー（188万〜351万局面・3,350万パラメータを約8〜20秒/エポックで高速学習）による量子化融合 `.nnue`（`SHOGINN4` 形式・64MB）書き出し
+  - `train-nnue`: 3階層仮想ファクタライザ（`W_global + W_region + W_hkp`）付きマルチスレッド C++ 疎 AdamW トレーナー（188万〜375万局面・3,350万パラメータを約8〜22秒/エポックで高速学習）による量子化融合 `.nnue`（`SHOGINN4` 形式・64MB）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力、および **USI `go mate <time|infinite>` 詰将棋探索** 対応
   - `arbiter` サブコマンドにより、Python 対局基盤へ C++ コア直結の正確なルール判定を提供
@@ -106,7 +106,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 | `EvalFile` | string | `<empty>` | `Evaluator=nnue` 時に読み込む `.nnue` ファイルパス |
 | `Hash` | spin | `64` | 置換表サイズ (MB, 1–4096) |
 | `Threads` | spin | `1` | Lazy SMP 探索スレッド数 (1–32、対局時は 8〜16 推奨) |
-| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` / `UseSEE` / `UseMate1Ply` / `UseMate3Ply` / `UseMateSolver` / `UseFutility` | check | `true` (`UseMate3Ply` は `false`) | 各探索・詰み判定手法の個別 ON/OFF（アブレーション実験用） |
+| `UseTT` / `UseQuiescence` / `UsePVS` / `UseNullMove` / `UseLMR` / `UseSEE` / `UseMate1Ply` / `UseMate3Ply` / `UseMateSolver` / `UseFutility` / `UseSearchV2` | check | `true` (`UseMate3Ply` は `false`) | 各探索・詰み判定・Search v2 強化パックの個別 ON/OFF（アブレーション実験用） |
 | `MateSolverNodes` | spin | `15000` | ルート `df-pn` 詰みソルバの1手あたり最大ノード数 (0–500000) |
 
 ### CUI で人間 vs AI 対局
@@ -130,7 +130,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 
 # 3. 固定基準相手（PST / Gen2 / Gen4）に対する Pentanomial ガントレット検証（500局面集・ログ自動保存）
 .venv/bin/python -m shogi_lab gauntlet \
-  --name HalfKP_v8 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v8_halfkp.nnue \
+  --name HalfKP_v9 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v9_halfkp.nnue \
   --openings data/openings/balanced_500.sfen --games 200 --movetime 100 --concurrency 12
 
 # 4. 自己対局データから重複なしバランス開始局面集を再抽出する場合
@@ -155,19 +155,24 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（250ms/局面）:**
   - `AlphaBeta`（1T）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（1T）+ `int8` AVX-VNNI **HalfKP NNUE (`shogi_v8_halfkp.nnue`, `SHOGINN4`)**: **約 2.04M NPS（終盤 2.49M NPS）** / 平均到達深さ **8.90** / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（**8T Lazy SMP**）+ **HalfKP NNUE (`shogi_v8_halfkp.nnue`)**: **約 11.28M NPS（最大 13.37M NPS）** / 平均到達深さ **9.50** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（1T）+ `int8` AVX-VNNI **HalfKP NNUE (`shogi_v9_halfkp.nnue`, `SHOGINN4`)**: **約 2.13M NPS（終盤 2.70M NPS）** / 平均到達深さ **8.90（sel 16.50）** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（**8T Lazy SMP**）+ **HalfKP NNUE (`shogi_v9_halfkp.nnue`)**: **約 11.63M NPS（最大 13.40M NPS）** / 平均到達深さ **9.80（sel 17.10）** / 戦術・詰み **4/4 (100%)**
   - `AlphaBeta`（1T / 8T / 16T）+ 旧 `SHOGINN3` (`shogi_v6_gen4.nnue`): **3.02M / 16.95M / 21.84M NPS**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
   - **`df-pn` 詰みソルバ (`go mate`):** 7手詰みを **< 1ms（792ノード）**、13手詰み（二枚飛車追い詰め）を **9ms（9,406ノード / 約 1.04M NPS）** で完全証明
 - **強さ検証（公式 Pentanomial 固定基準ガントレット・全ログ `experiments/` 保存済み）:**
-  - 条件: `data/openings/balanced_500.sfen`（重複なし100開始局面×先後入替＝各200局）・1手100ms・1T・先後ペア5値集計（Pentanomial）
+  - 条件: `data/openings/balanced_500.sfen`（重複なし100〜200開始局面×先後入替＝各200〜400局）・1手100ms・1T・先後ペア5値集計（Pentanomial）
   - 固定基準相手（`data/anchors.json`）: `Anchor_PST`（Phase 3 PST）、`Anchor_Gen2`（`shogi_v4_gen2.nnue`）、`Anchor_Gen4`（`shogi_v6_gen4.nnue`）
 
-  | 評価対象モデル | vs `Anchor_PST` (200局) | vs `Anchor_Gen2` (200局) | vs `Anchor_Gen4` (200局) | 保存ログ |
+  | 評価対象モデル | vs `Anchor_PST` (200局) | vs `Anchor_Gen2` (200局) | vs `Anchor_Gen4` (200–400局) | 保存ログ |
   | :--- | :--- | :--- | :--- | :--- |
   | **`Gen4_v6` (`shogi_v6_gen4.nnue`, `SHOGINN3`)** | **81.0%** (`+251.9 ± 61.5`) `Penta=[3,0,32,0,65]` | **70.0%** (`+147.2 ± 47.7`) `Penta=[5,0,50,0,45]` | — | `experiments/gauntlet_official_Gen4_v6/` |
-  | **`HalfKP_v8` (`shogi_v8_halfkp.nnue`, `SHOGINN4`)** | **80.0%** (`+240.8 ± 61.5`) `Penta=[4,0,32,0,64]` | **75.2%** (`+193.2 ± 53.0`) `Penta=[4,0,41,1,54]` | **54.8%** (`+33.1 ± 41.6`) `Penta=[14,0,62,1,23]` | `experiments/gauntlet_official_HalfKP_v8/` |
+  | **`HalfKP_v8` (`shogi_v8_halfkp.nnue`, `SHOGINN4`)** | **80.0%** (`+240.8 ± 61.5`) `Penta=[4,0,32,0,64]` | **75.2%** (`+193.2 ± 53.0`) `Penta=[4,0,41,1,54]` | **54.8%** (`+33.1 ± 41.6`, 200局) `Penta=[14,0,62,1,23]` | `experiments/gauntlet_official_HalfKP_v8/` |
+  | **`HalfKP_v9` (`shogi_v9_halfkp.nnue`, `SHOGINN4`, 3.75M)** | **88.5%** (`+354.5 ± 77.7`) `Penta=[1,0,21,0,78]` | **78.0%** (`+219.9 ± 57.7`) `Penta=[4,0,36,0,60]` | **65.8%** (`+113.3 ± 36.5`, **400局**) `Penta=[24,2,85,2,87]` | `experiments/gauntlet_official_HalfKP_v9/`, `experiments/gauntlet_official_HalfKP_v9_vs_gen4/` |
+
+  - 直接比較（Pentanomial・各200局・ログ保存済み）:
+    - `HalfKP_v9` vs `HalfKP_v8`（Gen6 vs Gen5）: **55.0%** (`+34.9 ± 47.7`, `Penta=[19,1,50,1,29]`) — `experiments/match_official_HalfKP_v9_vs_v8/`
+    - `UseSearchV2=true` vs `false`（Search v2 アブレーション）: **51.5%** (`+10.4 ± 46.5`, `Penta=[21,2,51,2,24]`) — `experiments/match_official_SearchV2_tuned_ablation/`
 
 ---
 

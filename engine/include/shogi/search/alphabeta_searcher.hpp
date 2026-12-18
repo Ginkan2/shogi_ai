@@ -39,10 +39,14 @@ private:
         std::array<int, MAX_PLY> pv_len_{};
         std::array<std::array<Move, 2>, MAX_PLY> killers_{};
         std::array<std::array<std::array<int32_t, SQ_NB>, HIST_FROM_NB>, COLOR_NB> history_{};
+        std::array<std::array<Move, SQ_NB>, PIECE_NB> countermoves_{};
+        std::array<Score, MAX_PLY> eval_stack_{};
+        std::array<Move, MAX_PLY> move_stack_{};
 
         uint64_t nodes = 0;
         uint64_t unflushed_nodes = 0;
         int seldepth = 0;
+        int root_depth = 1;
         bool aborted = false;
 
         // Last fully completed root iteration result (for Lazy SMP best-thread selection)
@@ -57,6 +61,9 @@ private:
             for (auto& c : history_) {
                 for (auto& f : c) f.fill(0);
             }
+            for (auto& p : countermoves_) p.fill(Move::none());
+            eval_stack_.fill(SCORE_INFINITE);
+            move_stack_.fill(Move::none());
         }
 
         void prepare_for_search() {
@@ -66,9 +73,12 @@ private:
                     for (int32_t& v : f) v >>= 1;
                 }
             }
+            eval_stack_.fill(SCORE_INFINITE);
+            move_stack_.fill(Move::none());
             nodes = 0;
             unflushed_nodes = 0;
             seldepth = 0;
+            root_depth = 1;
             aborted = false;
             completed_depth = 0;
             completed_score = 0;
@@ -79,12 +89,15 @@ private:
     };
 
     Score negamax(WorkerState& w, Position& pos, IEvaluator& eval, int depth, int ply,
-                  Score alpha, Score beta, bool allow_null, Move root_pv_hint = Move::none());
+                  Score alpha, Score beta, bool allow_null, Move root_pv_hint = Move::none(),
+                  Move excluded_move = Move::none());
 
     Score qsearch(WorkerState& w, Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta);
 
-    int score_move(const WorkerState& w, const Position& pos, Color us, Move m, Move tt_move, int ply) const;
-    void update_quiet_heuristics(WorkerState& w, Color us, Move m, int depth, int ply);
+    int score_move(const WorkerState& w, const Position& pos, Color us, Move m, Move tt_move,
+                   Move countermove, int ply) const;
+    void update_quiet_heuristics(WorkerState& w, Color us, Move m, Move prev_move,
+                                 const Move* quiets_tried, int quiets_count, int depth, int ply);
 
     void flush_nodes(WorkerState& w);
     bool should_stop(WorkerState& w, bool is_main);

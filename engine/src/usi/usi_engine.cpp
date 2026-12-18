@@ -115,6 +115,7 @@ void UsiEngine::handle_usi(std::ostream& out) {
     oss << "option name UseMateSolver type check default " << (config_.use_mate_solver ? "true" : "false") << '\n';
     oss << "option name MateSolverNodes type spin default " << config_.mate_solver_nodes << " min 0 max 500000\n";
     oss << "option name UseFutility type check default " << (config_.use_futility ? "true" : "false") << '\n';
+    oss << "option name UseSearchV2 type check default " << (config_.use_search_v2 ? "true" : "false") << '\n';
     oss << "usiok";
     write_line(out, oss.str());
 }
@@ -189,6 +190,8 @@ void UsiEngine::handle_setoption(std::istringstream& iss, std::ostream& out) {
         config_.mate_solver_nodes = std::clamp(std::stoi(value), 0, 500000);
     } else if (name == "UseFutility") {
         config_.use_futility = parse_bool(value);
+    } else if (name == "UseSearchV2") {
+        config_.use_search_v2 = parse_bool(value);
     }
 }
 
