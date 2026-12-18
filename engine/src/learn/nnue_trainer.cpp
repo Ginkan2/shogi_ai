@@ -302,12 +302,10 @@ float forward_backward_sample(const Dataset& ds,
         out += hd.w4[k] * h3[k];
     }
 
-    // Phase-adaptive WDL blend: trust search eval in opening (b=0), blend more real game outcome in endgame (b=3)
-    const float eff_lambda = std::min(0.30f, result_lambda + 0.05f * static_cast<float>(s.phase_bucket));
     const float pred_cp = s.mat_cp + out * SCALE;
     const float pred_prob = sigmoid(pred_cp / SIGMOID_K);
     const float score_prob = sigmoid(s.score_cp / SIGMOID_K);
-    const float target_prob = (1.0f - eff_lambda) * score_prob + eff_lambda * s.result;
+    const float target_prob = (1.0f - result_lambda) * score_prob + result_lambda * s.result;
     const float diff = pred_prob - target_prob;
     const float loss = diff * diff;
 
@@ -457,18 +455,20 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         std::normal_distribution<float> d2(0.0f, std::sqrt(1.0f / static_cast<float>(2 * H1)));
         std::normal_distribution<float> d3(0.0f, std::sqrt(1.0f / static_cast<float>(H2)));
         std::normal_distribution<float> d4(0.0f, 0.05f);
-        for (int b = 0; b < OUT_BUCKETS; ++b) {
-            HeadTensors& hd = w.sm.heads[b];
-            for (auto& row : hd.w2) {
-                for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
-            }
-            hd.b2.fill(0.05f);
-            for (auto& row : hd.w3) {
-                for (float& x : row) x = std::clamp(d3(rng), -1.9f, 1.9f);
-            }
-            hd.b3.fill(0.05f);
-            for (float& x : hd.w4) x = d4(rng);
-            hd.b4 = 0.0f;
+        // Initialize head 0 and clone across all phase heads so every phase starts from a coherent shared prior
+        HeadTensors& h0 = w.sm.heads[0];
+        for (auto& row : h0.w2) {
+            for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
+        }
+        h0.b2.fill(0.05f);
+        for (auto& row : h0.w3) {
+            for (float& x : row) x = std::clamp(d3(rng), -1.9f, 1.9f);
+        }
+        h0.b3.fill(0.05f);
+        for (float& x : h0.w4) x = d4(rng);
+        h0.b4 = 0.0f;
+        for (int b = 1; b < OUT_BUCKETS; ++b) {
+            w.sm.heads[b] = h0;
         }
     }
 
@@ -742,34 +742,42 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                 }
             }
 
+            // Count samples per phase head in this batch for unbiased per-head gradient normalization
+            std::array<size_t, OUT_BUCKETS> head_counts{};
+            for (size_t li = 0; li < b_len; ++li) {
+                ++head_counts[ds.samples[order[b_start + li]].phase_bucket];
+            }
+
             adamw_step_range(w.sm.w_global.data(), adam_m.sm.w_global.data(), adam_v.sm.w_global.data(),
                              g0.w_global.data(), w.sm.w_global.size(), inv_b, cur_lr, cfg.weight_decay,
                              bc1_dense, bc2_dense, 2.0f);
             adamw_step_range(w.sm.b1.data(), adam_m.sm.b1.data(), adam_v.sm.b1.data(),
                              g0.b1.data(), H1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense, 2.0f);
             for (int b = 0; b < OUT_BUCKETS; ++b) {
+                if (head_counts[b] == 0) continue;
+                const float inv_hb = 1.0f / static_cast<float>(head_counts[b]);
                 HeadTensors& wh = w.sm.heads[b];
                 HeadTensors& mh = adam_m.sm.heads[b];
                 HeadTensors& vh = adam_v.sm.heads[b];
                 const HeadTensors& gh = g0.heads[b];
                 for (int j = 0; j < H2; ++j) {
                     adamw_step_range(wh.w2[j].data(), mh.w2[j].data(), vh.w2[j].data(),
-                                     gh.w2[j].data(), 2 * H1, inv_b, cur_lr, cfg.weight_decay,
+                                     gh.w2[j].data(), 2 * H1, inv_hb, cur_lr, cfg.weight_decay,
                                      bc1_dense, bc2_dense, 1.98f);
                 }
                 adamw_step_range(wh.b2.data(), mh.b2.data(), vh.b2.data(),
-                                 gh.b2.data(), H2, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+                                 gh.b2.data(), H2, inv_hb, cur_lr, 0.0f, bc1_dense, bc2_dense);
                 for (int r = 0; r < H3; ++r) {
                     adamw_step_range(wh.w3[r].data(), mh.w3[r].data(), vh.w3[r].data(),
-                                     gh.w3[r].data(), H2, inv_b, cur_lr, cfg.weight_decay,
+                                     gh.w3[r].data(), H2, inv_hb, cur_lr, cfg.weight_decay,
                                      bc1_dense, bc2_dense, 1.98f);
                 }
                 adamw_step_range(wh.b3.data(), mh.b3.data(), vh.b3.data(),
-                                 gh.b3.data(), H3, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+                                 gh.b3.data(), H3, inv_hb, cur_lr, 0.0f, bc1_dense, bc2_dense);
                 adamw_step_range(wh.w4.data(), mh.w4.data(), vh.w4.data(),
-                                 gh.w4.data(), H3, inv_b, cur_lr, cfg.weight_decay, bc1_dense, bc2_dense, 8.0f);
+                                 gh.w4.data(), H3, inv_hb, cur_lr, cfg.weight_decay, bc1_dense, bc2_dense, 8.0f);
                 adamw_step_range(&wh.b4, &mh.b4, &vh.b4,
-                                 &gh.b4, 1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+                                 &gh.b4, 1, inv_hb, cur_lr, 0.0f, bc1_dense, bc2_dense);
             }
         }
 
