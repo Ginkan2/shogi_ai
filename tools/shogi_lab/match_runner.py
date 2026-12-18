@@ -1,4 +1,4 @@
-"""Automated USI-vs-USI match runner with paired openings, SPRT, and KIF/SFEN logging."""
+"""Automated USI-vs-USI match runner with pair-atomic openings, pentanomial stats/SPRT, and logging."""
 
 from __future__ import annotations
 
@@ -6,13 +6,19 @@ import concurrent.futures
 import datetime as dt
 import json
 import subprocess
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional
 
 from shogi_lab.arbiter import ShogiArbiter
 from shogi_lab.kifu import STARTPOS_SFEN, export_kif
-from shogi_lab.stats import compute_match_stats, compute_sprt
+from shogi_lab.stats import (
+    PentanomialCounts,
+    compute_match_stats,
+    compute_pentanomial_sprt,
+    compute_pentanomial_stats,
+)
 from shogi_lab.usi_client import UsiEngineClient
 
 
@@ -34,6 +40,7 @@ class TimeControl:
 @dataclass
 class GameRecord:
     game_id: int
+    pair_id: int
     black: str
     white: str
     winner: str  # "A", "B", or "DRAW"
@@ -81,6 +88,7 @@ def play_single_game(
     start_sfen: Optional[str] = None,
 ) -> GameRecord:
     """Play a single game between spec_a and spec_b (alternating colors by game_id)."""
+    pair_id = game_id // 2
     a_is_black = (game_id % 2 == 0)
     black_spec, black_tag = (spec_a, "A") if a_is_black else (spec_b, "B")
     white_spec, white_tag = (spec_b, "B") if a_is_black else (spec_a, "A")
@@ -152,6 +160,7 @@ def play_single_game(
 
     return GameRecord(
         game_id=game_id,
+        pair_id=pair_id,
         black=black_spec.name,
         white=white_spec.name,
         winner=winner,
@@ -172,49 +181,72 @@ def run_match(
     max_plies: int = 256,
     concurrency: int = 4,
     openings: Optional[List[str]] = None,
+    openings_path: Optional[Path] = None,
     use_sprt: bool = False,
     sprt_elo0: float = 0.0,
     sprt_elo1: float = 20.0,
+    min_pairs: int = 25,
     save_kif: bool = True,
     out_dir: Optional[Path] = None,
     repo_root: Optional[Path] = None,
     verbose: bool = True,
 ) -> Dict[str, object]:
-    """Run an N-game match (with optional paired openings and SPRT early stopping)."""
+    """Run a pair-atomic color-swapped match with pentanomial stats and pentanomial SPRT."""
+    num_pairs = max(1, (num_games + 1) // 2)
+    target_games = 2 * num_pairs
+
     records: List[GameRecord] = []
     wins_a = 0
     losses_a = 0
     draws = 0
     reasons: Dict[str, int] = {}
+    penta = PentanomialCounts()
+    pair_buf: Dict[int, List[GameRecord]] = {}
     sprt_final = None
 
-    workers = max(1, min(concurrency, num_games))
+    workers = max(1, min(concurrency, target_games))
 
-    def opening_for_game(gid: int) -> Optional[str]:
+    def opening_for_pair(pid: int) -> Optional[str]:
         if not openings:
             return None
-        # Paired color-swapped openings: games (0,1) use opening 0, (2,3) use opening 1, etc.
-        return openings[(gid // 2) % len(openings)]
+        return openings[pid % len(openings)]
 
-    next_gid = 0
+    # Queue of game IDs waiting to be submitted; we always enqueue both halves of a pair together
+    pending_gids: Deque[int] = deque()
+    next_pair = 0
     stop_scheduling = False
+
+    def enqueue_next_pair() -> bool:
+        nonlocal next_pair
+        if stop_scheduling or next_pair >= num_pairs:
+            return False
+        pending_gids.append(2 * next_pair)
+        pending_gids.append(2 * next_pair + 1)
+        next_pair += 1
+        return True
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         in_flight: Dict[concurrent.futures.Future[GameRecord], int] = {}
 
-        while next_gid < num_games and len(in_flight) < workers:
-            fut = pool.submit(
-                play_single_game,
-                next_gid,
-                spec_a,
-                spec_b,
-                arbiter_path,
-                tc,
-                max_plies,
-                opening_for_game(next_gid),
-            )
-            in_flight[fut] = next_gid
-            next_gid += 1
+        def fill_workers() -> None:
+            while len(in_flight) < workers:
+                if not pending_gids:
+                    if not enqueue_next_pair():
+                        break
+                gid = pending_gids.popleft()
+                fut = pool.submit(
+                    play_single_game,
+                    gid,
+                    spec_a,
+                    spec_b,
+                    arbiter_path,
+                    tc,
+                    max_plies,
+                    opening_for_pair(gid // 2),
+                )
+                in_flight[fut] = gid
+
+        fill_workers()
 
         while in_flight:
             done, _ = concurrent.futures.wait(
@@ -232,48 +264,51 @@ def run_match(
                     draws += 1
                 reasons[rec.reason] = reasons.get(rec.reason, 0) + 1
 
-                sprt_note = ""
-                if use_sprt:
-                    sprt_final = compute_sprt(wins_a, losses_a, draws, sprt_elo0, sprt_elo1)
-                    sprt_note = (
-                        f" | LLR={sprt_final.llr:+.2f} "
-                        f"[{sprt_final.lower_bound:.2f}, {sprt_final.upper_bound:.2f}]"
-                    )
-                    if sprt_final.status != "CONTINUE":
-                        stop_scheduling = True
+                p_list = pair_buf.setdefault(rec.pair_id, [])
+                p_list.append(rec)
+                pair_completed = (len(p_list) == 2)
+                if pair_completed:
+                    p_list.sort(key=lambda r: r.game_id)
+                    penta.add_pair(p_list[0].winner, p_list[1].winner)
+                    if use_sprt:
+                        sprt_final = compute_pentanomial_sprt(
+                            penta, sprt_elo0, sprt_elo1, min_pairs=min_pairs
+                        )
+                        if sprt_final.status != "CONTINUE":
+                            stop_scheduling = True
 
-                if verbose:
-                    w_label = (
-                        spec_a.name
-                        if rec.winner == "A"
-                        else (spec_b.name if rec.winner == "B" else "DRAW")
+                if verbose and (pair_completed or len(records) == target_games):
+                    pstats = compute_pentanomial_stats(penta)
+                    elo_live = (
+                        f"{pstats.elo_diff:+.1f}"
+                        + (f"+/-{pstats.elo_error_95:.1f}" if pstats.elo_error_95 else "")
+                        if pstats.elo_diff is not None
+                        else ("+inf" if pstats.score >= 1.0 else "-inf")
                     )
+                    sprt_note = ""
+                    if use_sprt and sprt_final is not None:
+                        sprt_note = (
+                            f" | LLR={sprt_final.llr:+.2f} "
+                            f"[{sprt_final.lower_bound:.2f}, {sprt_final.upper_bound:.2f}]"
+                        )
                     print(
-                        f"[Game {len(records):>3}/{num_games}] "
-                        f"B={rec.black} vs W={rec.white} -> {w_label} "
-                        f"({rec.reason}, {rec.plies} plies){sprt_note}",
+                        f"[Pair {penta.pairs:>3}/{num_pairs} | {len(records):>3}g] "
+                        f"W/L/D=+{wins_a}-{losses_a}={draws} | "
+                        f"Penta=[{penta.ll},{penta.ld},{penta.dd_wl},{penta.wd},{penta.ww}] | "
+                        f"Elo={elo_live}{sprt_note}",
                         flush=True,
                     )
 
-                if not stop_scheduling and next_gid < num_games:
-                    nfut = pool.submit(
-                        play_single_game,
-                        next_gid,
-                        spec_a,
-                        spec_b,
-                        arbiter_path,
-                        tc,
-                        max_plies,
-                        opening_for_game(next_gid),
-                    )
-                    in_flight[nfut] = next_gid
-                    next_gid += 1
+            # Note: any second half already in pending_gids is STILL submitted even if stop_scheduling=True
+            fill_workers()
 
     records.sort(key=lambda r: r.game_id)
-    stats = compute_match_stats(wins_a, losses_a, draws)
+    tri_stats = compute_match_stats(wins_a, losses_a, draws)
+    penta_stats = compute_pentanomial_stats(penta)
     if use_sprt:
-        sprt_final = compute_sprt(wins_a, losses_a, draws, sprt_elo0, sprt_elo1)
+        sprt_final = compute_pentanomial_sprt(penta, sprt_elo0, sprt_elo1, min_pairs=min_pairs)
     avg_plies = sum(r.plies for r in records) / len(records) if records else 0.0
+    unique_openings_used = len({r.start_sfen for r in records})
 
     summary: Dict[str, object] = {
         "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
@@ -282,15 +317,28 @@ def run_match(
         "engine_b": {"name": spec_b.name, "path": str(spec_b.path), "options": spec_b.options},
         "time_control": asdict(tc),
         "max_plies": max_plies,
-        "paired_openings": len(openings) if openings else 0,
-        "games": stats.total,
-        "wins_a": stats.wins,
-        "losses_a": stats.losses,
-        "draws": stats.draws,
-        "score_a": round(stats.score, 4),
-        "ci_95": [round(stats.ci_low, 4), round(stats.ci_high, 4)],
-        "elo_diff_a": round(stats.elo_diff, 1) if stats.elo_diff is not None else None,
-        "elo_error_95": round(stats.elo_error_95, 1) if stats.elo_error_95 is not None else None,
+        "openings_file": str(openings_path) if openings_path else None,
+        "paired_openings_pool": len(openings) if openings else 0,
+        "unique_openings_used": unique_openings_used,
+        "pairs": penta_stats.pairs,
+        "games": tri_stats.total,
+        "wins_a": tri_stats.wins,
+        "losses_a": tri_stats.losses,
+        "draws": tri_stats.draws,
+        "pentanomial": {
+            "LL": penta.ll,
+            "LD": penta.ld,
+            "DD_WL": penta.dd_wl,
+            "WD": penta.wd,
+            "WW": penta.ww,
+        },
+        "score_a": round(penta_stats.score, 4),
+        "ci_95": [round(penta_stats.ci_low, 4), round(penta_stats.ci_high, 4)],
+        "elo_diff_a": round(penta_stats.elo_diff, 1) if penta_stats.elo_diff is not None else None,
+        "elo_error_95": round(penta_stats.elo_error_95, 1) if penta_stats.elo_error_95 is not None else None,
+        "trinomial_elo_error_95": (
+            round(tri_stats.elo_error_95, 1) if tri_stats.elo_error_95 is not None else None
+        ),
         "sprt": asdict(sprt_final) if sprt_final is not None else None,
         "avg_plies": round(avg_plies, 1),
         "reasons": reasons,
@@ -332,26 +380,33 @@ def run_match(
 
     if verbose:
         elo_str = (
-            f"{stats.elo_diff:+.1f}" + (f" +/- {stats.elo_error_95:.1f}" if stats.elo_error_95 else "")
-            if stats.elo_diff is not None
-            else ("+inf" if stats.score >= 1.0 else "-inf")
+            f"{penta_stats.elo_diff:+.1f}"
+            + (f" +/- {penta_stats.elo_error_95:.1f}" if penta_stats.elo_error_95 else "")
+            if penta_stats.elo_diff is not None
+            else ("+inf" if penta_stats.score >= 1.0 else "-inf")
         )
-        print("\n=== Match Summary ===")
+        print("\n=== Match Summary (Pentanomial) ===")
         print(f"Engine A: {spec_a.name} ({spec_a.options})")
         print(f"Engine B: {spec_b.name} ({spec_b.options})")
         print(
-            f"Result (A): +{stats.wins} -{stats.losses} ={stats.draws} "
-            f"| Score: {stats.score * 100:.1f}% (95% CI: {stats.ci_low * 100:.1f}%..{stats.ci_high * 100:.1f}%) "
-            f"| Elo: {elo_str}"
+            f"Pairs: {penta_stats.pairs} ({tri_stats.total} games, {unique_openings_used} unique openings) "
+            f"| Penta [LL,LD,DD/WL,WD,WW]: [{penta.ll}, {penta.ld}, {penta.dd_wl}, {penta.wd}, {penta.ww}]"
+        )
+        print(
+            f"Games (A): +{tri_stats.wins} -{tri_stats.losses} ={tri_stats.draws} "
+            f"| Score: {penta_stats.score * 100:.1f}% "
+            f"(95% CI: {penta_stats.ci_low * 100:.1f}%..{penta_stats.ci_high * 100:.1f}%) "
+            f"| Pentanomial Elo: {elo_str}"
         )
         if sprt_final is not None:
             print(
-                f"SPRT [{sprt_final.elo0:.1f}, {sprt_final.elo1:.1f}]: "
+                f"Pentanomial SPRT [{sprt_final.elo0:.1f}, {sprt_final.elo1:.1f}] "
+                f"(min_pairs={sprt_final.min_pairs}): "
                 f"LLR={sprt_final.llr:+.2f} "
                 f"({sprt_final.lower_bound:.2f} .. {sprt_final.upper_bound:.2f}) -> {sprt_final.status}"
             )
         print(f"Avg plies: {avg_plies:.1f} | Reasons: {reasons}")
         if out_dir is not None:
-            print(f"Saved logs (JSON/SFEN/KIF) to: {out_dir}")
+            print(f"Saved logs (JSON/SFEN) to: {out_dir}")
 
     return summary

@@ -31,7 +31,8 @@
 
 ### Python 研究・対局基盤 (`tools/shogi_lab/`)
 - **プロジェクト専用 `.venv` で完結**（標準ライブラリのみで全基本機能が動作、PyTorch は任意追加で GPU 学習に対応）
-- **並列自動対局 (`match`):** 先後入替ペア開始局面集、Elo / 95% 信頼区間、**GSPRT 早期終了**、Git コミットハッシュ付きログ（JSON / SFEN / UTF-8 KIF）の自動保存
+- **並列自動対局 (`match`) & 固定基準相手ガントレット (`gauntlet`):** 先後入替の2局を1組として集計する **Pentanomial 統計**・**Pentanomial GSPRT（最低ペア数下限 `min_pairs=25` 付き）**・固定基準相手（`PST` / `Gen2` / `Gen4`）との一括検証、および Git コミットハッシュ付きログ（JSON / SFEN / UTF-8 KIF）の自動保存
+- **開始局面抽出 (`extract-openings`):** 自己対局データから 12〜24手目・`|eval_cp| < 150`・1対局1局面・重複なし・C++審判検証済みの開始局面集（`data/openings/balanced_500.sfen`）を自動生成
 - **ベンチマーク (`bench`):** 序盤・中盤・終盤・詰み/戦術局面での NPS・平均深さ・seldepth・正答率計測および過去結果との差分比較
 - **自己対局・NNUE 学習 (`selfplay` / `train-nnue`):** C++ 高速 CPU バックエンド（`--backend cpp`）と PyTorch GPU バックエンド（`--backend torch`）を統一インターフェースで切替可能
 - **CUI 対局 (`play`):** ターミナル上で手軽に AI と対局可能
@@ -53,9 +54,12 @@ shogi_ai/
 │   │   └── usi/                # usi_engine
 │   ├── src/                    # 各モジュール実装・main.cpp
 │   └── tests/                  # GoogleTest 単体テスト (38テスト全合格)
-├── tools/shogi_lab/            # Python USI / 自動対局 / SPRT / ベンチ / KIF / CUI / PyTorch NNUE
+├── tools/
+│   ├── shogi_lab/              # Python USI / 自動対局 / Pentanomial SPRT / ガントレット / 開始局面抽出 / ベンチ / KIF / CUI
+│   └── tests/                  # Python 統計・開始局面抽出テスト (unittest)
 ├── data/
-│   ├── openings/               # 検証済み12戦型バランス開始局面集 (basic_openings.sfen)
+│   ├── anchors.json            # 固定基準相手定義 (PST / Gen2 / Gen4)
+│   ├── openings/               # 重複なし500局面集 (balanced_500.sfen) & 12戦型基本集 (basic_openings.sfen)
 │   ├── suites/                 # ベンチマーク・戦術テスト集 (bench_positions.json)
 │   └── weights/                # 学習済み .nnue 重み配置先（git 管理外）
 └── experiments/                # 自動対局ログ・棋譜・自己対局データ・ベンチ結果（git 管理外）
@@ -124,12 +128,15 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   --backend cpp --data experiments/selfplay_10k.tsv \
   --out data/weights/shogi_v3_kb.nnue --epochs 2 --threads 8 --lr 0.001 --wd 0.05 --lambda 0.0
 
-# 3. 学習済み NNUE vs PST の同一実時間ペア開始局面 SPRT 対局
-.venv/bin/python -m shogi_lab match \
-  --name-a NNUE_v3_KB --opt-a Evaluator=nnue --opt-a EvalFile=data/weights/shogi_v3_kb.nnue \
-  --name-b PST --opt-b Evaluator=pst \
-  --openings data/openings/basic_openings.sfen \
-  --games 48 --movetime 100 --concurrency 12 --sprt
+# 3. 固定基準相手（PST / Gen2 / Gen4）に対する Pentanomial ガントレット検証（500局面集・ログ自動保存）
+.venv/bin/python -m shogi_lab gauntlet \
+  --name HalfKP_v8 --opt Evaluator=nnue --opt EvalFile=data/weights/shogi_v8_halfkp.nnue \
+  --openings data/openings/balanced_500.sfen --games 200 --movetime 100 --concurrency 12
+
+# 4. 自己対局データから重複なしバランス開始局面集を再抽出する場合
+.venv/bin/python -m shogi_lab extract-openings \
+  --data experiments/selfplay_gen4_15k.tsv experiments/selfplay_gen5_hkp_15k.tsv \
+  --out data/openings/balanced_500.sfen --count 500 --min-ply 12 --max-ply 24 --max-abs-eval 150
 ```
 
 ### ベンチマーク（NPS・深さ・戦術正答率）
@@ -153,17 +160,14 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `AlphaBeta`（1T / 8T / 16T）+ 旧 `SHOGINN3` (`shogi_v6_gen4.nnue`): **3.02M / 16.95M / 21.84M NPS**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
   - **`df-pn` 詰みソルバ (`go mate`):** 7手詰みを **< 1ms（792ノード）**、13手詰み（二枚飛車追い詰め）を **9ms（9,406ノード / 約 1.04M NPS）** で完全証明
-- **強さ検証（12戦型ペア開始局面）:**
-  - `Phase 3 Full` vs `Phase 2 素の AlphaBeta`（80ms/手）: **+19 -0 =0（100%、SPRT `H1_ACCEPTED`）**
-  - `探索強化パック (SEE + 1手詰み + RFP/Futility/LMP)` ON vs OFF（100ms/手・48局）: **+34 -12 =2（72.9%、+172.0 ± 114.0 Elo）**
-  - `NNUE 第1世代 (shogi_v3_kb.nnue, 53万局面)` vs `PST`（100ms/手・48局）: **+29 -19 =0（60.4%、+73.5 Elo）**
-  - `NNUE 第2世代 (shogi_v4_gen2.nnue, 126万局面)` vs `NNUE 第1世代`（100ms/手・48局）: **+39 -7 =2（83.3%、+279.6 ± 144.0 Elo、SPRT `H1_ACCEPTED`）**
-  - `NNUE 第2世代 (shogi_v4_gen2.nnue)` vs `PST`（100ms/手・24局）: **+17 -7 =0（70.8%、+154.1 Elo）**
-  - `NNUE 第3世代 (shogi_v5_gen3.nnue, +1.5万局@7kノード)` vs `NNUE 第2世代`（100ms/手）: **+16 -4 =1（78.6%、+225.7 Elo、開幕10連勝で SPRT `LLR=+2.99` 到達）**
-  - `NNUE 第4世代 (shogi_v6_gen4.nnue, SHOGINN3)` vs `NNUE 第3世代`（100ms/手・96局）: **+61 -33 =2（64.6%、+104.4 ± 73.2 Elo）**
-  - **`HalfKP NNUE 第5世代 (shogi_v8_halfkp.nnue, SHOGINN4, +1.5万局@8k / 351万局面)` vs `SHOGINN3 第4世代`（100ms/手・96局）: +56 -39 =1（58.9%、+62.2 Elo / Gen5計192局で +111 -78 =3, +60.4 ± 49.5 Elo）**
-  - `NNUE 第4世代 (shogi_v6_gen4.nnue)` vs `PST`（100ms/手・24局）: **+22 -2 =0（91.7%、+416.6 Elo）**
-  - **`Lazy SMP 8スレッド` vs `1スレッド`（100ms/手）: +9 -0 =0（100%、SPRT `LLR=+4.64 → H1_ACCEPTED`）**
+- **強さ検証（公式 Pentanomial 固定基準ガントレット・全ログ `experiments/` 保存済み）:**
+  - 条件: `data/openings/balanced_500.sfen`（重複なし100開始局面×先後入替＝各200局）・1手100ms・1T・先後ペア5値集計（Pentanomial）
+  - 固定基準相手（`data/anchors.json`）: `Anchor_PST`（Phase 3 PST）、`Anchor_Gen2`（`shogi_v4_gen2.nnue`）、`Anchor_Gen4`（`shogi_v6_gen4.nnue`）
+
+  | 評価対象モデル | vs `Anchor_PST` (200局) | vs `Anchor_Gen2` (200局) | vs `Anchor_Gen4` (200局) | 保存ログ |
+  | :--- | :--- | :--- | :--- | :--- |
+  | **`Gen4_v6` (`shogi_v6_gen4.nnue`, `SHOGINN3`)** | **81.0%** (`+251.9 ± 61.5`) `Penta=[3,0,32,0,65]` | **70.0%** (`+147.2 ± 47.7`) `Penta=[5,0,50,0,45]` | — | `experiments/gauntlet_official_Gen4_v6/` |
+  | **`HalfKP_v8` (`shogi_v8_halfkp.nnue`, `SHOGINN4`)** | **80.0%** (`+240.8 ± 61.5`) `Penta=[4,0,32,0,64]` | **75.2%** (`+193.2 ± 53.0`) `Penta=[4,0,41,1,54]` | **54.8%** (`+33.1 ± 41.6`) `Penta=[14,0,62,1,23]` | `experiments/gauntlet_official_HalfKP_v8/` |
 
 ---
 

@@ -10,7 +10,9 @@ from typing import Dict, List, Optional
 
 from shogi_lab.benchmark import run_benchmark
 from shogi_lab.cui_play import play_cui
+from shogi_lab.gauntlet import run_gauntlet
 from shogi_lab.match_runner import EngineSpec, TimeControl, load_openings, run_match
+from shogi_lab.openings import extract_balanced_openings
 from shogi_lab.train_nnue_torch import train_nnue_torch
 
 
@@ -54,12 +56,44 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_match.add_argument("--byoyomi", type=int, default=None, help="Byoyomi in ms")
     p_match.add_argument("--max-plies", type=int, default=256)
     p_match.add_argument("--concurrency", type=int, default=4)
-    p_match.add_argument("--sprt", action="store_true", help="Enable SPRT early stopping")
+    p_match.add_argument("--sprt", action="store_true", help="Enable pentanomial SPRT early stopping")
     p_match.add_argument("--elo0", type=float, default=0.0)
     p_match.add_argument("--elo1", type=float, default=20.0)
+    p_match.add_argument("--min-pairs", type=int, default=25, help="Minimum opening pairs before SPRT can stop")
     p_match.add_argument("--no-kif", action="store_true", help="Skip exporting per-game KIF files")
     p_match.add_argument("--out-dir", type=Path, default=None)
     p_match.add_argument("--no-save", action="store_true")
+
+    # --- gauntlet subcommand ---
+    p_gauntlet = sub.add_parser("gauntlet", help="Evaluate a candidate against fixed anchor opponents")
+    p_gauntlet.add_argument("--engine", type=Path, default=_default_engine_path())
+    p_gauntlet.add_argument("--name", type=str, required=True, help="Candidate label")
+    p_gauntlet.add_argument("--opt", action="append", help="USI option for candidate (Key=Value)")
+    p_gauntlet.add_argument("--shared-opt", action="append", help="USI option applied to both sides (Key=Value)")
+    p_gauntlet.add_argument("--anchors-file", type=Path, default=repo_root / "data" / "anchors.json")
+    p_gauntlet.add_argument("--anchors", type=str, default=None, help="Comma-separated anchor IDs (e.g. pst,gen2,gen4)")
+    p_gauntlet.add_argument("--openings", type=Path, default=repo_root / "data" / "openings" / "balanced_500.sfen")
+    p_gauntlet.add_argument("--arbiter", type=Path, default=_default_engine_path())
+    p_gauntlet.add_argument("--games", type=int, default=200, help="Games per anchor (even; 200 = 100 pairs)")
+    p_gauntlet.add_argument("--depth", type=int, default=None)
+    p_gauntlet.add_argument("--nodes", type=int, default=None)
+    p_gauntlet.add_argument("--movetime", type=int, default=100, help="Move time in ms")
+    p_gauntlet.add_argument("--byoyomi", type=int, default=None)
+    p_gauntlet.add_argument("--max-plies", type=int, default=256)
+    p_gauntlet.add_argument("--concurrency", type=int, default=12)
+    p_gauntlet.add_argument("--save-kif", action="store_true", help="Also export per-game KIF files")
+    p_gauntlet.add_argument("--out-dir", type=Path, default=None)
+
+    # --- extract-openings subcommand ---
+    p_open = sub.add_parser("extract-openings", help="Extract balanced deduplicated openings from self-play TSVs")
+    p_open.add_argument("--data", type=Path, nargs="+", required=True, help="Input self-play .tsv file(s)")
+    p_open.add_argument("--out", type=Path, default=repo_root / "data" / "openings" / "balanced_500.sfen")
+    p_open.add_argument("--count", type=int, default=500)
+    p_open.add_argument("--min-ply", type=int, default=12)
+    p_open.add_argument("--max-ply", type=int, default=24)
+    p_open.add_argument("--max-abs-eval", type=float, default=150.0)
+    p_open.add_argument("--seed", type=int, default=20261218)
+    p_open.add_argument("--arbiter", type=Path, default=_default_engine_path())
 
     # --- bench subcommand ---
     p_bench = sub.add_parser("bench", help="Run NPS, depth, and tactical benchmark suite")
@@ -146,12 +180,57 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_plies=args.max_plies,
             concurrency=args.concurrency,
             openings=openings,
+            openings_path=args.openings,
             use_sprt=args.sprt,
             sprt_elo0=args.elo0,
             sprt_elo1=args.elo1,
+            min_pairs=args.min_pairs,
             save_kif=not args.no_kif,
             out_dir=out_dir,
             repo_root=repo_root,
+        )
+        return 0
+
+    if args.command == "gauntlet":
+        cand = EngineSpec(args.name, args.engine, _parse_options(args.opt))
+        tc = TimeControl(
+            depth=args.depth,
+            nodes=args.nodes,
+            movetime_ms=None if (args.depth or args.nodes or args.byoyomi) else args.movetime,
+            byoyomi_ms=args.byoyomi,
+        )
+        anchor_ids = [s.strip() for s in args.anchors.split(",") if s.strip()] if args.anchors else None
+        run_gauntlet(
+            candidate=cand,
+            anchors_path=args.anchors_file,
+            openings_path=args.openings,
+            arbiter_path=args.arbiter,
+            tc=tc,
+            repo_root=repo_root,
+            games_per_anchor=args.games,
+            max_plies=args.max_plies,
+            concurrency=args.concurrency,
+            anchor_ids=anchor_ids,
+            shared_options=_parse_options(args.shared_opt),
+            save_kif=args.save_kif,
+            out_dir=args.out_dir,
+        )
+        return 0
+
+    if args.command == "extract-openings":
+        res = extract_balanced_openings(
+            tsv_paths=args.data,
+            out_path=args.out,
+            count=args.count,
+            min_ply=args.min_ply,
+            max_ply=args.max_ply,
+            max_abs_eval=args.max_abs_eval,
+            seed=args.seed,
+            arbiter_path=args.arbiter,
+        )
+        print(
+            f"[Openings] Scanned {res['scanned_lines']} rows across {res['qualifying_games']} games "
+            f"-> {res['unique_pool']} unique candidates -> wrote {res['written']} verified openings to {args.out}"
         )
         return 0
 

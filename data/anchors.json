@@ -1,0 +1,32 @@
+{
+  "description": "Fixed anchor opponents for reproducible non-chained strength evaluation.",
+  "default_openings": "data/openings/balanced_500.sfen",
+  "anchors": [
+    {
+      "id": "pst",
+      "name": "Anchor_PST",
+      "description": "Phase 3 O(1) incremental PSQT + king shelter baseline",
+      "options": {
+        "Evaluator": "pst"
+      }
+    },
+    {
+      "id": "gen2",
+      "name": "Anchor_Gen2",
+      "description": "SHOGINN3 9-bucket NNUE Gen2 (1.26M positions)",
+      "options": {
+        "Evaluator": "nnue",
+        "EvalFile": "data/weights/shogi_v4_gen2.nnue"
+      }
+    },
+    {
+      "id": "gen4",
+      "name": "Anchor_Gen4",
+      "description": "SHOGINN3 9-bucket NNUE Gen4 (1.88M Gen3+Gen4 sliding window)",
+      "options": {
+        "Evaluator": "nnue",
+        "EvalFile": "data/weights/shogi_v6_gen4.nnue"
+      }
+    }
+  ]
+}
