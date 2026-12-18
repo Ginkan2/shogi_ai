@@ -7,24 +7,31 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <random>
-#include <sstream>
 #include <thread>
 #include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace shogi {
 
 namespace {
 
-constexpr int BASE_DIM = NnueNetwork::BASE_DIM;
-constexpr int NUM_BUCKETS = NnueNetwork::NUM_BUCKETS;
-constexpr int BUCKET_DIM = NnueNetwork::INPUT_DIM; // 9 * 2344 = 21096
-constexpr int H1 = NnueNetwork::H1;
-constexpr int H2 = NnueNetwork::H2;
+constexpr int BASE_DIM = NnueNetwork::V4_BASE_DIM;   // 1615
+constexpr int NUM_REGIONS = 9;                       // 3x3 king grid
+constexpr int REGION_DIM = NUM_REGIONS * BASE_DIM;   // 14535
+constexpr int NUM_BUCKETS = NnueNetwork::V4_BUCKETS; // 81 exact king squares
+constexpr int HKP_DIM = NnueNetwork::V4_INPUT_DIM;   // 130815
+constexpr int H1 = NnueNetwork::V4_H1;               // 256
+constexpr int H2 = NnueNetwork::H2;                  // 32
+constexpr int H3 = NnueNetwork::H3;                  // 32
 constexpr float SCALE = NnueNetwork::OUTPUT_SCALE;
 constexpr float SIGMOID_K = 600.0f;
 
@@ -37,41 +44,134 @@ inline float sigmoid(float x) {
     return z / (1.0f + z);
 }
 
-struct Sample {
-    std::vector<uint16_t> base_us;
-    std::vector<uint16_t> base_them;
-    uint8_t bucket_us = 0;
-    uint8_t bucket_them = 0;
+inline void vec_add_256(float* dst, const float* src) {
+#ifdef __AVX2__
+    for (int i = 0; i < H1; i += 8) {
+        __m256 a = _mm256_loadu_ps(dst + i);
+        __m256 b = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(a, b));
+    }
+#else
+    for (int i = 0; i < H1; ++i) dst[i] += src[i];
+#endif
+}
+
+inline void vec_add3_256(float* dst, const float* a, const float* b, const float* c) {
+#ifdef __AVX2__
+    for (int i = 0; i < H1; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        __m256 vc = _mm256_loadu_ps(c + i);
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_add_ps(vd, va), _mm256_add_ps(vb, vc)));
+    }
+#else
+    for (int i = 0; i < H1; ++i) dst[i] += a[i] + b[i] + c[i];
+#endif
+}
+
+inline float dot_f32_512(const float* a, const float* b) {
+#ifdef __AVX2__
+    __m256 sum = _mm256_setzero_ps();
+    for (int i = 0; i < 2 * H1; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+#ifdef __FMA__
+        sum = _mm256_fmadd_ps(va, vb, sum);
+#else
+        sum = _mm256_add_ps(sum, _mm256_mul_ps(va, vb));
+#endif
+    }
+    __m128 low = _mm256_castps256_ps128(sum);
+    __m128 high = _mm256_extractf128_ps(sum, 1);
+    __m128 s4 = _mm_add_ps(low, high);
+    s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+    return _mm_cvtss_f32(s4);
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < 2 * H1; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+
+inline void fmadd_row_512(float* gw, float* dh, const float* w, const float* h, float dz) {
+#ifdef __AVX2__
+    const __m256 vdz = _mm256_set1_ps(dz);
+    for (int i = 0; i < 2 * H1; i += 8) {
+        __m256 vh = _mm256_loadu_ps(h + i);
+        __m256 vw = _mm256_loadu_ps(w + i);
+        __m256 vgw = _mm256_loadu_ps(gw + i);
+        __m256 vdh = _mm256_loadu_ps(dh + i);
+#ifdef __FMA__
+        _mm256_storeu_ps(gw + i, _mm256_fmadd_ps(vdz, vh, vgw));
+        _mm256_storeu_ps(dh + i, _mm256_fmadd_ps(vdz, vw, vdh));
+#else
+        _mm256_storeu_ps(gw + i, _mm256_add_ps(vgw, _mm256_mul_ps(vdz, vh)));
+        _mm256_storeu_ps(dh + i, _mm256_add_ps(vdh, _mm256_mul_ps(vdz, vw)));
+#endif
+    }
+#else
+    for (int i = 0; i < 2 * H1; ++i) {
+        gw[i] += dz * h[i];
+        dh[i] += dz * w[i];
+    }
+#endif
+}
+
+// Flat-pooled sample representation: 24 bytes/sample, zero per-sample heap allocations
+struct SampleMeta {
+    uint32_t us_off = 0;
+    uint32_t them_off = 0;
+    uint8_t us_len = 0;
+    uint8_t them_len = 0;
+    uint8_t ksq_us = 0;
+    uint8_t ksq_them = 0;
     float mat_cp = 0.0f;
     float score_cp = 0.0f;
     float result = 0.5f;
 };
 
-// Virtual Factorizer weights:
-// Effective embedding for (bucket b, base feature f) = w_global[f] + w_bucket[b * BASE_DIM + f].
-// Fused into a single table on export so inference pays zero extra lookups.
-struct FloatWeights {
-    std::vector<float> w_global; // BASE_DIM * H1
-    std::vector<float> w_bucket; // BUCKET_DIM * H1
+struct Dataset {
+    std::vector<SampleMeta> samples;
+    std::vector<uint16_t> feat_pool;
+};
+
+// Small dense tensors (1.7 MB total per thread)
+struct SmallTensors {
+    std::vector<float> w_global; // BASE_DIM * H1 (1615 * 256 = 413,440 floats)
     std::array<float, H1> b1{};
     std::array<std::array<float, 2 * H1>, H2> w2{};
     std::array<float, H2> b2{};
-    std::array<float, H2> w3{};
-    float b3 = 0.0f;
+    std::array<std::array<float, H2>, H3> w3{};
+    std::array<float, H3> b3{};
+    std::array<float, H3> w4{};
+    float b4 = 0.0f;
 
-    FloatWeights()
-        : w_global(static_cast<size_t>(BASE_DIM) * H1, 0.0f),
-          w_bucket(static_cast<size_t>(BUCKET_DIM) * H1, 0.0f) {}
+    SmallTensors() : w_global(static_cast<size_t>(BASE_DIM) * H1, 0.0f) {}
 
     void zero() {
         std::fill(w_global.begin(), w_global.end(), 0.0f);
-        std::fill(w_bucket.begin(), w_bucket.end(), 0.0f);
         b1.fill(0.0f);
         for (auto& r : w2) r.fill(0.0f);
         b2.fill(0.0f);
-        w3.fill(0.0f);
-        b3 = 0.0f;
+        for (auto& r : w3) r.fill(0.0f);
+        b3.fill(0.0f);
+        w4.fill(0.0f);
+        b4 = 0.0f;
     }
+};
+
+// Full 3-Level Virtual Factorizer weights for SHOGINN4 (HalfKP + Enemy King):
+//   W_eff(k, f) = w_global[f] + w_region[region(k), f] + w_hkp[k, f]
+struct ModelWeights {
+    SmallTensors sm;
+    std::vector<float> w_region; // REGION_DIM * H1 (14.9 MB)
+    std::vector<float> w_hkp;    // HKP_DIM * H1    (134.0 MB)
+
+    ModelWeights()
+        : w_region(static_cast<size_t>(REGION_DIM) * H1, 0.0f),
+          w_hkp(static_cast<size_t>(HKP_DIM) * H1, 0.0f) {}
 };
 
 void adamw_step_range(float* p, float* m, float* v, const float* g, size_t n,
@@ -80,12 +180,16 @@ void adamw_step_range(float* p, float* m, float* v, const float* g, size_t n,
     constexpr float BETA1 = 0.9f;
     constexpr float BETA2 = 0.999f;
     constexpr float EPS = 1e-8f;
+    const float inv_bc1 = 1.0f / bc1;
+    const float inv_bc2 = 1.0f / bc2;
     for (size_t i = 0; i < n; ++i) {
         const float gi = g[i] * inv_batch;
-        m[i] = BETA1 * m[i] + (1.0f - BETA1) * gi;
-        v[i] = BETA2 * v[i] + (1.0f - BETA2) * gi * gi;
-        const float mh = m[i] / bc1;
-        const float vh = v[i] / bc2;
+        const float mi = BETA1 * m[i] + (1.0f - BETA1) * gi;
+        const float vi = BETA2 * v[i] + (1.0f - BETA2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        const float mh = mi * inv_bc1;
+        const float vh = vi * inv_bc2;
         float val = p[i] - lr * (mh / (std::sqrt(vh) + EPS) + wd * p[i]);
         if (clamp_abs > 0.0f) {
             val = std::clamp(val, -clamp_abs, clamp_abs);
@@ -94,99 +198,94 @@ void adamw_step_range(float* p, float* m, float* v, const float* g, size_t n,
     }
 }
 
-void reduce_and_adamw(FloatWeights& w, FloatWeights& m, FloatWeights& v,
-                      std::vector<FloatWeights>& tgrads,
-                      int batch_size, int step, float lr, float wd, int num_threads) {
-    const float inv_b = 1.0f / static_cast<float>(batch_size);
-    const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(step));
-    const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(step));
-
-    // Parallel reduce + AdamW over w_bucket (largest tensor: 2.7M floats)
-    const size_t n_b = w.w_bucket.size();
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(num_threads));
-    for (int t = 0; t < num_threads; ++t) {
-        const size_t i0 = (n_b * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
-        const size_t i1 = (n_b * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
-        pool.emplace_back([&, i0, i1]() {
-            float* g0 = tgrads[0].w_bucket.data();
-            for (int k = 1; k < num_threads; ++k) {
-                const float* gk = tgrads[k].w_bucket.data();
-                for (size_t i = i0; i < i1; ++i) g0[i] += gk[i];
-            }
-            // Stronger regularization on bucket deltas encourages sharing via w_global
-            adamw_step_range(w.w_bucket.data() + i0, m.w_bucket.data() + i0,
-                             v.w_bucket.data() + i0, g0 + i0, i1 - i0,
-                             inv_b, lr, wd * 2.0f, bc1, bc2, 2.0f);
-        });
+// Sparse AdamW update for a single H1-wide embedding row with exact lazy weight decay
+// and configurable epsilon (prevents single-sample Adam step blowup on rare HalfKP rows).
+void adamw_sparse_row(float* p, float* m, float* v, float* g,
+                      float inv_batch, float lr, float wd, float lazy_decay,
+                      float bc1, float bc2, float eps, float clamp_abs) {
+    constexpr float BETA1 = 0.9f;
+    constexpr float BETA2 = 0.999f;
+    const float inv_bc1 = 1.0f / bc1;
+    const float inv_bc2 = 1.0f / bc2;
+    for (int i = 0; i < H1; ++i) {
+        const float gi = g[i] * inv_batch;
+        g[i] = 0.0f;
+        const float pi = p[i] * lazy_decay;
+        const float mi = BETA1 * m[i] + (1.0f - BETA1) * gi;
+        const float vi = BETA2 * v[i] + (1.0f - BETA2) * gi * gi;
+        m[i] = mi;
+        v[i] = vi;
+        const float mh = mi * inv_bc1;
+        const float vh = vi * inv_bc2;
+        float val = pi - lr * (mh / (std::sqrt(vh) + eps) + wd * pi);
+        val = std::clamp(val, -clamp_abs, clamp_abs);
+        p[i] = val;
     }
-    for (auto& th : pool) th.join();
-
-    // Reduce + AdamW over smaller tensors
-    for (int k = 1; k < num_threads; ++k) {
-        for (size_t i = 0; i < w.w_global.size(); ++i) tgrads[0].w_global[i] += tgrads[k].w_global[i];
-        for (int i = 0; i < H1; ++i) tgrads[0].b1[i] += tgrads[k].b1[i];
-        for (int j = 0; j < H2; ++j) {
-            for (int c = 0; c < 2 * H1; ++c) tgrads[0].w2[j][c] += tgrads[k].w2[j][c];
-            tgrads[0].b2[j] += tgrads[k].b2[j];
-            tgrads[0].w3[j] += tgrads[k].w3[j];
-        }
-        tgrads[0].b3 += tgrads[k].b3;
-    }
-
-    adamw_step_range(w.w_global.data(), m.w_global.data(), v.w_global.data(),
-                     tgrads[0].w_global.data(), w.w_global.size(), inv_b, lr, wd, bc1, bc2, 2.0f);
-    adamw_step_range(w.b1.data(), m.b1.data(), v.b1.data(),
-                     tgrads[0].b1.data(), H1, inv_b, lr, 0.0f, bc1, bc2, 2.0f);
-    // Clamp w2 to [-1.98, 1.98] so int8 quantization (QB=64 -> [-127, 127]) has zero clipping loss
-    for (int j = 0; j < H2; ++j) {
-        adamw_step_range(w.w2[j].data(), m.w2[j].data(), v.w2[j].data(),
-                         tgrads[0].w2[j].data(), 2 * H1, inv_b, lr, wd, bc1, bc2, 1.98f);
-    }
-    adamw_step_range(w.b2.data(), m.b2.data(), v.b2.data(),
-                     tgrads[0].b2.data(), H2, inv_b, lr, 0.0f, bc1, bc2);
-    adamw_step_range(w.w3.data(), m.w3.data(), v.w3.data(),
-                     tgrads[0].w3.data(), H2, inv_b, lr, wd, bc1, bc2, 8.0f);
-    adamw_step_range(&w.b3, &m.b3, &v.b3, &tgrads[0].b3, 1, inv_b, lr, 0.0f, bc1, bc2);
 }
 
-float eval_sample(const Sample& s, const FloatWeights& w, float result_lambda,
-                  FloatWeights* grad, float* out_mae_cp = nullptr) {
-    std::array<float, H1> a_us = w.b1;
-    std::array<float, H1> a_th = w.b1;
+float forward_backward_sample(const Dataset& ds,
+                              size_t sample_idx,
+                              const ModelWeights& w,
+                              float result_lambda,
+                              SmallTensors* sm_grad,
+                              float* out_daus,
+                              float* out_dath,
+                              float* out_mae_cp = nullptr) {
+    const SampleMeta& s = ds.samples[sample_idx];
+    const uint16_t* us_feats = ds.feat_pool.data() + s.us_off;
+    const uint16_t* them_feats = ds.feat_pool.data() + s.them_off;
 
-    const size_t off_us = static_cast<size_t>(s.bucket_us) * BASE_DIM;
-    const size_t off_th = static_cast<size_t>(s.bucket_them) * BASE_DIM;
+    const int reg_us = NnueNetwork::hkp_region_bucket(s.ksq_us);
+    const int reg_th = NnueNetwork::hkp_region_bucket(s.ksq_them);
+    const size_t reg_off_us = static_cast<size_t>(reg_us) * BASE_DIM;
+    const size_t reg_off_th = static_cast<size_t>(reg_th) * BASE_DIM;
+    const size_t hkp_off_us = static_cast<size_t>(s.ksq_us) * BASE_DIM;
+    const size_t hkp_off_th = static_cast<size_t>(s.ksq_them) * BASE_DIM;
 
-    for (uint16_t f : s.base_us) {
-        const float* rg = w.w_global.data() + static_cast<size_t>(f) * H1;
-        const float* rb = w.w_bucket.data() + (off_us + f) * H1;
-        for (int i = 0; i < H1; ++i) a_us[i] += rg[i] + rb[i];
+    alignas(32) std::array<float, H1> a_us = w.sm.b1;
+    alignas(32) std::array<float, H1> a_th = w.sm.b1;
+
+    for (uint8_t k = 0; k < s.us_len; ++k) {
+        const size_t f = us_feats[k];
+        vec_add3_256(a_us.data(),
+                     w.sm.w_global.data() + f * H1,
+                     w.w_region.data() + (reg_off_us + f) * H1,
+                     w.w_hkp.data() + (hkp_off_us + f) * H1);
     }
-    for (uint16_t f : s.base_them) {
-        const float* rg = w.w_global.data() + static_cast<size_t>(f) * H1;
-        const float* rb = w.w_bucket.data() + (off_th + f) * H1;
-        for (int i = 0; i < H1; ++i) a_th[i] += rg[i] + rb[i];
+    for (uint8_t k = 0; k < s.them_len; ++k) {
+        const size_t f = them_feats[k];
+        vec_add3_256(a_th.data(),
+                     w.sm.w_global.data() + f * H1,
+                     w.w_region.data() + (reg_off_th + f) * H1,
+                     w.w_hkp.data() + (hkp_off_th + f) * H1);
     }
 
-    std::array<float, 2 * H1> h1;
+    alignas(32) std::array<float, 2 * H1> h1;
     for (int i = 0; i < H1; ++i) {
         h1[i] = std::clamp(a_us[i], 0.0f, 1.0f);
         h1[H1 + i] = std::clamp(a_th[i], 0.0f, 1.0f);
     }
 
+    // L1: 512 -> 32
     std::array<float, H2> z2;
     std::array<float, H2> h2;
-    float out = w.b3;
     for (int j = 0; j < H2; ++j) {
-        float sum = w.b2[j];
-        const float* row = w.w2[j].data();
-        for (int k = 0; k < 2 * H1; ++k) {
-            sum += row[k] * h1[k];
-        }
+        const float sum = w.sm.b2[j] + dot_f32_512(w.sm.w2[j].data(), h1.data());
         z2[j] = sum;
         h2[j] = std::clamp(sum, 0.0f, 1.0f);
-        out += w.w3[j] * h2[j];
+    }
+
+    // L2: 32 -> 32
+    std::array<float, H3> z3;
+    std::array<float, H3> h3;
+    float out = w.sm.b4;
+    for (int k = 0; k < H3; ++k) {
+        float sum = w.sm.b3[k];
+        const float* row = w.sm.w3[k].data();
+        for (int j = 0; j < H2; ++j) sum += row[j] * h2[j];
+        z3[k] = sum;
+        h3[k] = std::clamp(sum, 0.0f, 1.0f);
+        out += w.sm.w4[k] * h3[k];
     }
 
     const float pred_cp = s.mat_cp + out * SCALE;
@@ -200,62 +299,71 @@ float eval_sample(const Sample& s, const FloatWeights& w, float result_lambda,
         *out_mae_cp = std::abs(pred_cp - s.score_cp);
     }
 
-    if (grad != nullptr) {
+    if (sm_grad != nullptr) {
         const float d_out = 2.0f * diff * pred_prob * (1.0f - pred_prob) * (SCALE / SIGMOID_K);
-        grad->b3 += d_out;
+        sm_grad->b4 += d_out;
 
-        std::array<float, 2 * H1> d_h1{};
-        for (int j = 0; j < H2; ++j) {
-            grad->w3[j] += d_out * h2[j];
-            if (z2[j] > 0.0f && z2[j] < 1.0f) {
-                const float dz = d_out * w.w3[j];
-                grad->b2[j] += dz;
-                float* gw2 = grad->w2[j].data();
-                const float* w2row = w.w2[j].data();
-                for (int k = 0; k < 2 * H1; ++k) {
-                    gw2[k] += dz * h1[k];
-                    d_h1[k] += dz * w2row[k];
+        // Backprop L3 -> L2 (32 -> 32)
+        std::array<float, H2> d_h2{};
+        for (int k = 0; k < H3; ++k) {
+            sm_grad->w4[k] += d_out * h3[k];
+            if (z3[k] > 0.0f && z3[k] < 1.0f) {
+                const float dz3 = d_out * w.sm.w4[k];
+                sm_grad->b3[k] += dz3;
+                float* gw3 = sm_grad->w3[k].data();
+                const float* w3row = w.sm.w3[k].data();
+                for (int j = 0; j < H2; ++j) {
+                    gw3[j] += dz3 * h2[j];
+                    d_h2[j] += dz3 * w3row[j];
                 }
             }
         }
 
-        std::array<float, H1> d_aus{};
-        std::array<float, H1> d_ath{};
+        // Backprop L1 (32 -> 512)
+        alignas(32) std::array<float, 2 * H1> d_h1{};
+        for (int j = 0; j < H2; ++j) {
+            if (z2[j] > 0.0f && z2[j] < 1.0f) {
+                const float dz2 = d_h2[j];
+                sm_grad->b2[j] += dz2;
+                fmadd_row_512(sm_grad->w2[j].data(), d_h1.data(), w.sm.w2[j].data(), h1.data(), dz2);
+            }
+        }
+
+        // Backprop FT activations -> store d_aus / d_ath for Phase 2 sparse scatter
         for (int i = 0; i < H1; ++i) {
-            if (a_us[i] > 0.0f && a_us[i] < 1.0f) d_aus[i] = d_h1[i];
-            if (a_th[i] > 0.0f && a_th[i] < 1.0f) d_ath[i] = d_h1[H1 + i];
-            grad->b1[i] += d_aus[i] + d_ath[i];
+            const float gu = (a_us[i] > 0.0f && a_us[i] < 1.0f) ? d_h1[i] : 0.0f;
+            const float gt = (a_th[i] > 0.0f && a_th[i] < 1.0f) ? d_h1[H1 + i] : 0.0f;
+            out_daus[i] = gu;
+            out_dath[i] = gt;
+            sm_grad->b1[i] += gu + gt;
         }
-        for (uint16_t f : s.base_us) {
-            float* gg = grad->w_global.data() + static_cast<size_t>(f) * H1;
-            float* gb = grad->w_bucket.data() + (off_us + f) * H1;
-            for (int i = 0; i < H1; ++i) {
-                gg[i] += d_aus[i];
-                gb[i] += d_aus[i];
-            }
+
+        // Accumulate dense global embedding gradients immediately (1.65 MB fits in L2/L3 cache)
+        for (uint8_t k = 0; k < s.us_len; ++k) {
+            vec_add_256(sm_grad->w_global.data() + static_cast<size_t>(us_feats[k]) * H1, out_daus);
         }
-        for (uint16_t f : s.base_them) {
-            float* gg = grad->w_global.data() + static_cast<size_t>(f) * H1;
-            float* gb = grad->w_bucket.data() + (off_th + f) * H1;
-            for (int i = 0; i < H1; ++i) {
-                gg[i] += d_ath[i];
-                gb[i] += d_ath[i];
-            }
+        for (uint8_t k = 0; k < s.them_len; ++k) {
+            vec_add_256(sm_grad->w_global.data() + static_cast<size_t>(them_feats[k]) * H1, out_dath);
         }
     }
 
     return loss;
 }
 
-bool load_dataset(const std::string& path, std::vector<Sample>& samples) {
+bool load_dataset(const std::string& path, Dataset& ds) {
     std::ifstream ifs(path);
     if (!ifs) return false;
 
     static const MaterialEvaluator mat_eval;
     Position pos;
     StateInfo st;
-    std::vector<int> tmp_feats;
+    int tmp_feats[64];
     std::string line;
+
+    ds.samples.clear();
+    ds.feat_pool.clear();
+    ds.samples.reserve(1000000);
+    ds.feat_pool.reserve(76000000);
 
     while (std::getline(ifs, line)) {
         if (line.empty() || line[0] == '#') continue;
@@ -270,26 +378,28 @@ bool load_dataset(const std::string& path, std::vector<Sample>& samples) {
 
         if (!pos.set_sfen(sfen, st)) continue;
 
-        Sample s;
+        SampleMeta s;
         s.mat_cp = static_cast<float>(mat_eval.evaluate(pos));
         s.score_cp = score_cp;
         s.result = result;
 
         const Color us = pos.side_to_move();
-        s.bucket_us = static_cast<uint8_t>(NnueNetwork::king_bucket(us, pos.king_square(us)));
-        s.bucket_them = static_cast<uint8_t>(NnueNetwork::king_bucket(~us, pos.king_square(~us)));
+        s.ksq_us = static_cast<uint8_t>(NnueNetwork::hkp_king_bucket(us, pos.king_square(us)));
+        s.ksq_them = static_cast<uint8_t>(NnueNetwork::hkp_king_bucket(~us, pos.king_square(~us)));
 
-        NnueNetwork::extract_base_features(pos, us, tmp_feats);
-        s.base_us.reserve(tmp_feats.size());
-        for (int f : tmp_feats) s.base_us.push_back(static_cast<uint16_t>(f));
+        s.us_off = static_cast<uint32_t>(ds.feat_pool.size());
+        const int n_us = NnueNetwork::extract_hkp_base_features(pos, us, tmp_feats);
+        s.us_len = static_cast<uint8_t>(n_us);
+        for (int i = 0; i < n_us; ++i) ds.feat_pool.push_back(static_cast<uint16_t>(tmp_feats[i]));
 
-        NnueNetwork::extract_base_features(pos, ~us, tmp_feats);
-        s.base_them.reserve(tmp_feats.size());
-        for (int f : tmp_feats) s.base_them.push_back(static_cast<uint16_t>(f));
+        s.them_off = static_cast<uint32_t>(ds.feat_pool.size());
+        const int n_th = NnueNetwork::extract_hkp_base_features(pos, ~us, tmp_feats);
+        s.them_len = static_cast<uint8_t>(n_th);
+        for (int i = 0; i < n_th; ++i) ds.feat_pool.push_back(static_cast<uint16_t>(tmp_feats[i]));
 
-        samples.push_back(std::move(s));
+        ds.samples.push_back(s);
     }
-    return !samples.empty();
+    return !ds.samples.empty();
 }
 
 } // namespace
@@ -298,102 +408,359 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     const auto t0 = std::chrono::steady_clock::now();
     TrainStats stats;
 
-    std::vector<Sample> all_samples;
-    if (!load_dataset(cfg.data_path, all_samples)) {
+    Dataset ds;
+    if (!load_dataset(cfg.data_path, ds)) {
         std::cerr << "Error: failed to load training samples from " << cfg.data_path << '\n';
         return stats;
     }
 
-    // Split train/val before shuffling training order (reduces cross-game leakage from contiguous selfplay)
-    const size_t val_n = std::max<size_t>(1, static_cast<size_t>(all_samples.size() * cfg.val_ratio));
-    const size_t train_n = (all_samples.size() > val_n) ? (all_samples.size() - val_n) : all_samples.size();
+    const size_t total_n = ds.samples.size();
+    const size_t val_n = std::max<size_t>(1, static_cast<size_t>(total_n * cfg.val_ratio));
+    const size_t train_n = (total_n > val_n) ? (total_n - val_n) : total_n;
     stats.train_samples = train_n;
-    stats.val_samples = all_samples.size() - train_n;
+    stats.val_samples = total_n - train_n;
 
     std::mt19937_64 rng(cfg.seed);
 
-    // Initialize residual factorizer weights near zero
-    FloatWeights w, adam_m, adam_v;
+    ModelWeights w;
+    ModelWeights adam_m;
+    ModelWeights adam_v;
+
+    // Initialize factorizer + 3-layer residual weights
     {
-        std::normal_distribution<float> dg(0.0f, 0.04f);
-        for (float& x : w.w_global) x = dg(rng);
-        // Bucket delta starts at 0 so early epochs share knowledge cleanly via w_global
-        std::fill(w.w_bucket.begin(), w.w_bucket.end(), 0.0f);
-        w.b1.fill(0.05f);
+        std::normal_distribution<float> dg(0.0f, 0.03f);
+        for (float& x : w.sm.w_global) x = dg(rng);
+        // Region & exact-king-square deltas start at 0 so early steps share knowledge via w_global
+        std::fill(w.w_region.begin(), w.w_region.end(), 0.0f);
+        std::fill(w.w_hkp.begin(), w.w_hkp.end(), 0.0f);
+        w.sm.b1.fill(0.05f);
 
         std::normal_distribution<float> d2(0.0f, std::sqrt(1.0f / static_cast<float>(2 * H1)));
-        for (auto& row : w.w2) {
+        for (auto& row : w.sm.w2) {
             for (float& x : row) x = std::clamp(d2(rng), -1.9f, 1.9f);
         }
-        w.b2.fill(0.05f);
+        w.sm.b2.fill(0.05f);
 
-        std::normal_distribution<float> d3(0.0f, 0.05f);
-        for (float& x : w.w3) x = d3(rng);
-        w.b3 = 0.0f;
+        std::normal_distribution<float> d3(0.0f, std::sqrt(1.0f / static_cast<float>(H2)));
+        for (auto& row : w.sm.w3) {
+            for (float& x : row) x = std::clamp(d3(rng), -1.9f, 1.9f);
+        }
+        w.sm.b3.fill(0.05f);
+
+        std::normal_distribution<float> d4(0.0f, 0.05f);
+        for (float& x : w.sm.w4) x = d4(rng);
+        w.sm.b4 = 0.0f;
     }
 
-    // Cap gradient threads at 8 for optimal L3 cache bandwidth during reduction
-    const int num_threads = std::clamp(cfg.threads, 1, 8);
-    std::vector<FloatWeights> thread_grads(static_cast<size_t>(num_threads));
+    const int num_threads = std::clamp(cfg.threads, 1, 16);
+    const size_t batch_cap = static_cast<size_t>(std::max(1, cfg.batch_size));
+
+    // Per-thread small dense gradients (~1.7 MB each)
+    std::vector<SmallTensors> thread_sm_grads(static_cast<size_t>(num_threads));
+
+    // Per-batch FT activation gradients for Phase 2 disjoint sparse scatter
+    std::vector<float> batch_daus(batch_cap * H1, 0.0f);
+    std::vector<float> batch_dath(batch_cap * H1, 0.0f);
+
+    // Single shared scratch buffers partitioned across threads by disjoint region / king-square ranges
+    std::vector<float> g_region(static_cast<size_t>(REGION_DIM) * H1, 0.0f);
+    std::vector<float> g_hkp(static_cast<size_t>(HKP_DIM) * H1, 0.0f);
+    std::vector<uint8_t> region_mark(REGION_DIM, 0);
+    std::vector<uint8_t> hkp_mark(HKP_DIM, 0);
+
+    // Per-row sparse AdamW step counters & lazy weight-decay timestamps
+    std::vector<uint32_t> region_step(REGION_DIM, 0);
+    std::vector<uint32_t> region_last(REGION_DIM, 0);
+    std::vector<uint32_t> hkp_step(HKP_DIM, 0);
+    std::vector<uint32_t> hkp_last(HKP_DIM, 0);
+
+    // Precompute disjoint [k0, k1) king-square ranges and [r0, r1) region ranges per thread
+    std::vector<int> k_ranges(static_cast<size_t>(num_threads + 1));
+    std::vector<int> r_ranges(static_cast<size_t>(num_threads + 1));
+    for (int t = 0; t <= num_threads; ++t) {
+        k_ranges[static_cast<size_t>(t)] = (NUM_BUCKETS * t) / num_threads;
+        r_ranges[static_cast<size_t>(t)] = (NUM_REGIONS * t) / num_threads;
+    }
+
     std::vector<size_t> order(train_n);
     std::iota(order.begin(), order.end(), 0);
 
-    std::cout << "[TrainNNUE-v3] Loaded " << all_samples.size() << " samples (train=" << train_n
-              << ", val=" << stats.val_samples << ") | 9 King Buckets (Factorized) | threads="
-              << num_threads << " | epochs=" << cfg.epochs << '\n' << std::flush;
+    std::cout << "[TrainNNUE-v4] Loaded " << total_n << " samples (train=" << train_n
+              << ", val=" << stats.val_samples
+              << ") | HalfKP 81x1615 -> 256x2 -> 32 -> 32 -> 1 (3-Level Factorized Sparse-AdamW) | threads="
+              << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs << '\n'
+              << std::flush;
 
-    int global_step = 0;
-    const int batches_per_epoch = std::max(1, static_cast<int>((train_n + cfg.batch_size - 1) / cfg.batch_size));
+    uint32_t global_step = 0;
+    const int batches_per_epoch = std::max(1, static_cast<int>((train_n + batch_cap - 1) / batch_cap));
     const int total_steps = cfg.epochs * batches_per_epoch;
 
-    FloatWeights best_w = w;
+    ModelWeights best_w = w;
     float best_val_loss = 1e9f;
     float best_val_mae = 0.0f;
     int best_epoch = 0;
 
+    // Helper to flush any pending lazy weight decay before validation or checkpoint snapshot
+    auto flush_lazy_decay = [&](float cur_lr) {
+        const float lr_reg = cur_lr * 0.7f;
+        const float lr_hkp = cur_lr * 0.4f;
+        const float wd_reg = cfg.weight_decay * 2.0f;
+        const float wd_hkp = cfg.weight_decay * 4.0f;
+        for (int r = 0; r < REGION_DIM; ++r) {
+            if (region_last[r] > 0 && region_last[r] < global_step) {
+                const uint32_t gap = global_step - region_last[r];
+                const float decay = std::exp(-static_cast<float>(gap) * lr_reg * wd_reg);
+                float* row = w.w_region.data() + static_cast<size_t>(r) * H1;
+                for (int i = 0; i < H1; ++i) row[i] *= decay;
+                region_last[r] = global_step;
+            }
+        }
+        for (int r = 0; r < HKP_DIM; ++r) {
+            if (hkp_last[r] > 0 && hkp_last[r] < global_step) {
+                const uint32_t gap = global_step - hkp_last[r];
+                const float decay = std::exp(-static_cast<float>(gap) * lr_hkp * wd_hkp);
+                float* row = w.w_hkp.data() + static_cast<size_t>(r) * H1;
+                for (int i = 0; i < H1; ++i) row[i] *= decay;
+                hkp_last[r] = global_step;
+            }
+        }
+    };
+
+    float last_lr = cfg.lr;
     for (int epoch = 1; epoch <= cfg.epochs; ++epoch) {
         std::shuffle(order.begin(), order.end(), rng);
         double train_loss_sum = 0.0;
 
-        for (size_t b_start = 0; b_start < train_n; b_start += static_cast<size_t>(cfg.batch_size)) {
-            const size_t b_end = std::min(train_n, b_start + static_cast<size_t>(cfg.batch_size));
+        for (size_t b_start = 0; b_start < train_n; b_start += batch_cap) {
+            const size_t b_end = std::min(train_n, b_start + batch_cap);
             const size_t b_len = b_end - b_start;
 
+            // --- Phase 1: Parallel forward + backward over batch ---
             std::vector<double> t_loss(static_cast<size_t>(num_threads), 0.0);
-            std::vector<std::thread> pool;
-            pool.reserve(static_cast<size_t>(num_threads));
-
-            for (int t = 0; t < num_threads; ++t) {
-                const size_t s0 = b_start + (b_len * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
-                const size_t s1 = b_start + (b_len * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
-                pool.emplace_back([&, t, s0, s1]() {
-                    thread_grads[t].zero();
-                    double lsum = 0.0;
-                    for (size_t i = s0; i < s1; ++i) {
-                        lsum += eval_sample(all_samples[order[i]], w, cfg.result_lambda, &thread_grads[t]);
-                    }
-                    t_loss[t] = lsum;
-                });
+            {
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(num_threads));
+                for (int t = 0; t < num_threads; ++t) {
+                    const size_t local0 = (b_len * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
+                    const size_t local1 = (b_len * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
+                    pool.emplace_back([&, t, local0, local1]() {
+                        thread_sm_grads[static_cast<size_t>(t)].zero();
+                        double lsum = 0.0;
+                        for (size_t li = local0; li < local1; ++li) {
+                            lsum += forward_backward_sample(
+                                ds, order[b_start + li], w, cfg.result_lambda,
+                                &thread_sm_grads[static_cast<size_t>(t)],
+                                batch_daus.data() + li * H1,
+                                batch_dath.data() + li * H1);
+                        }
+                        t_loss[static_cast<size_t>(t)] = lsum;
+                    });
+                }
+                for (auto& th : pool) th.join();
             }
-            for (auto& th : pool) th.join();
-
             for (double l : t_loss) train_loss_sum += l;
 
             ++global_step;
             const float progress = static_cast<float>(global_step) / static_cast<float>(std::max(1, total_steps));
             const float cur_lr = cfg.lr * (0.05f + 0.95f * 0.5f * (1.0f + std::cos(3.14159265f * progress)));
+            last_lr = cur_lr;
 
-            reduce_and_adamw(w, adam_m, adam_v, thread_grads,
-                             static_cast<int>(b_len), global_step, cur_lr, cfg.weight_decay, num_threads);
+            const float inv_b = 1.0f / static_cast<float>(b_len);
+            const float bc1_dense = 1.0f - std::pow(0.9f, static_cast<float>(global_step));
+            const float bc2_dense = 1.0f - std::pow(0.999f, static_cast<float>(global_step));
+            const float lr_reg = cur_lr * 0.7f;
+            const float lr_hkp = cur_lr * 0.4f;
+            const float wd_reg = cfg.weight_decay * 2.0f;
+            const float wd_hkp = cfg.weight_decay * 4.0f;
+            constexpr float EPS_REG = 1e-5f;
+            constexpr float EPS_HKP = 5e-5f;
+
+            // --- Phase 2: Parallel disjoint sparse scatter + AdamW for W_region & W_hkp ---
+            {
+                std::vector<std::thread> pool;
+                pool.reserve(static_cast<size_t>(num_threads));
+                for (int t = 0; t < num_threads; ++t) {
+                    const int k0 = k_ranges[static_cast<size_t>(t)];
+                    const int k1 = k_ranges[static_cast<size_t>(t + 1)];
+                    const int r0 = r_ranges[static_cast<size_t>(t)];
+                    const int r1 = r_ranges[static_cast<size_t>(t + 1)];
+
+                    pool.emplace_back([&, k0, k1, r0, r1]() {
+                        std::vector<int> touched_reg;
+                        std::vector<int> touched_hkp;
+                        touched_reg.reserve(2048);
+                        touched_hkp.reserve(8192);
+
+                        for (size_t li = 0; li < b_len; ++li) {
+                            const SampleMeta& s = ds.samples[order[b_start + li]];
+                            const float* gu = batch_daus.data() + li * H1;
+                            const float* gt = batch_dath.data() + li * H1;
+
+                            // W_region scatter for owned [r0, r1)
+                            if (r0 < r1) {
+                                const int reg_u = NnueNetwork::hkp_region_bucket(s.ksq_us);
+                                if (reg_u >= r0 && reg_u < r1) {
+                                    const uint16_t* uf = ds.feat_pool.data() + s.us_off;
+                                    const int base_row = reg_u * BASE_DIM;
+                                    for (uint8_t j = 0; j < s.us_len; ++j) {
+                                        const int row = base_row + uf[j];
+                                        if (!region_mark[row]) {
+                                            region_mark[row] = 1;
+                                            touched_reg.push_back(row);
+                                        }
+                                        vec_add_256(g_region.data() + static_cast<size_t>(row) * H1, gu);
+                                    }
+                                }
+                                const int reg_t = NnueNetwork::hkp_region_bucket(s.ksq_them);
+                                if (reg_t >= r0 && reg_t < r1) {
+                                    const uint16_t* tf = ds.feat_pool.data() + s.them_off;
+                                    const int base_row = reg_t * BASE_DIM;
+                                    for (uint8_t j = 0; j < s.them_len; ++j) {
+                                        const int row = base_row + tf[j];
+                                        if (!region_mark[row]) {
+                                            region_mark[row] = 1;
+                                            touched_reg.push_back(row);
+                                        }
+                                        vec_add_256(g_region.data() + static_cast<size_t>(row) * H1, gt);
+                                    }
+                                }
+                            }
+
+                            // W_hkp scatter for owned king squares [k0, k1)
+                            if (s.ksq_us >= k0 && s.ksq_us < k1) {
+                                const uint16_t* uf = ds.feat_pool.data() + s.us_off;
+                                const int base_row = static_cast<int>(s.ksq_us) * BASE_DIM;
+                                for (uint8_t j = 0; j < s.us_len; ++j) {
+                                    const int row = base_row + uf[j];
+                                    if (!hkp_mark[row]) {
+                                        hkp_mark[row] = 1;
+                                        touched_hkp.push_back(row);
+                                    }
+                                    vec_add_256(g_hkp.data() + static_cast<size_t>(row) * H1, gu);
+                                }
+                            }
+                            if (s.ksq_them >= k0 && s.ksq_them < k1) {
+                                const uint16_t* tf = ds.feat_pool.data() + s.them_off;
+                                const int base_row = static_cast<int>(s.ksq_them) * BASE_DIM;
+                                for (uint8_t j = 0; j < s.them_len; ++j) {
+                                    const int row = base_row + tf[j];
+                                    if (!hkp_mark[row]) {
+                                        hkp_mark[row] = 1;
+                                        touched_hkp.push_back(row);
+                                    }
+                                    vec_add_256(g_hkp.data() + static_cast<size_t>(row) * H1, gt);
+                                }
+                            }
+                        }
+
+                        // Sparse AdamW on touched W_region rows
+                        for (int row : touched_reg) {
+                            region_mark[row] = 0;
+                            const uint32_t prev_g = region_last[row];
+                            const uint32_t gap = (prev_g > 0 && global_step > prev_g + 1) ? (global_step - prev_g - 1) : 0;
+                            const float decay = (gap > 0) ? std::exp(-static_cast<float>(gap) * lr_reg * wd_reg) : 1.0f;
+                            const uint32_t stp = ++region_step[row];
+                            region_last[row] = global_step;
+                            const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(stp));
+                            const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(stp));
+                            const size_t off = static_cast<size_t>(row) * H1;
+                            adamw_sparse_row(w.w_region.data() + off, adam_m.w_region.data() + off,
+                                             adam_v.w_region.data() + off, g_region.data() + off,
+                                             inv_b, lr_reg, wd_reg, decay, bc1, bc2, EPS_REG, 2.0f);
+                        }
+
+                        // Sparse AdamW on touched W_hkp rows
+                        for (int row : touched_hkp) {
+                            hkp_mark[row] = 0;
+                            const uint32_t prev_g = hkp_last[row];
+                            const uint32_t gap = (prev_g > 0 && global_step > prev_g + 1) ? (global_step - prev_g - 1) : 0;
+                            const float decay = (gap > 0) ? std::exp(-static_cast<float>(gap) * lr_hkp * wd_hkp) : 1.0f;
+                            const uint32_t stp = ++hkp_step[row];
+                            hkp_last[row] = global_step;
+                            const float bc1 = 1.0f - std::pow(0.9f, static_cast<float>(stp));
+                            const float bc2 = 1.0f - std::pow(0.999f, static_cast<float>(stp));
+                            const size_t off = static_cast<size_t>(row) * H1;
+                            adamw_sparse_row(w.w_hkp.data() + off, adam_m.w_hkp.data() + off,
+                                             adam_v.w_hkp.data() + off, g_hkp.data() + off,
+                                             inv_b, lr_hkp, wd_hkp, decay, bc1, bc2, EPS_HKP, 2.0f);
+                        }
+                    });
+                }
+                for (auto& th : pool) th.join();
+            }
+
+            // Reduce & dense AdamW over small tensors (1.7 MB)
+            SmallTensors& g0 = thread_sm_grads[0];
+            for (int k = 1; k < num_threads; ++k) {
+                const SmallTensors& gk = thread_sm_grads[static_cast<size_t>(k)];
+                for (size_t i = 0; i < w.sm.w_global.size(); ++i) g0.w_global[i] += gk.w_global[i];
+                for (int i = 0; i < H1; ++i) g0.b1[i] += gk.b1[i];
+                for (int j = 0; j < H2; ++j) {
+                    for (int c = 0; c < 2 * H1; ++c) g0.w2[j][c] += gk.w2[j][c];
+                    g0.b2[j] += gk.b2[j];
+                }
+                for (int r = 0; r < H3; ++r) {
+                    for (int j = 0; j < H2; ++j) g0.w3[r][j] += gk.w3[r][j];
+                    g0.b3[r] += gk.b3[r];
+                    g0.w4[r] += gk.w4[r];
+                }
+                g0.b4 += gk.b4;
+            }
+
+            adamw_step_range(w.sm.w_global.data(), adam_m.sm.w_global.data(), adam_v.sm.w_global.data(),
+                             g0.w_global.data(), w.sm.w_global.size(), inv_b, cur_lr, cfg.weight_decay,
+                             bc1_dense, bc2_dense, 2.0f);
+            adamw_step_range(w.sm.b1.data(), adam_m.sm.b1.data(), adam_v.sm.b1.data(),
+                             g0.b1.data(), H1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense, 2.0f);
+            for (int j = 0; j < H2; ++j) {
+                adamw_step_range(w.sm.w2[j].data(), adam_m.sm.w2[j].data(), adam_v.sm.w2[j].data(),
+                                 g0.w2[j].data(), 2 * H1, inv_b, cur_lr, cfg.weight_decay,
+                                 bc1_dense, bc2_dense, 1.98f);
+            }
+            adamw_step_range(w.sm.b2.data(), adam_m.sm.b2.data(), adam_v.sm.b2.data(),
+                             g0.b2.data(), H2, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+            for (int r = 0; r < H3; ++r) {
+                adamw_step_range(w.sm.w3[r].data(), adam_m.sm.w3[r].data(), adam_v.sm.w3[r].data(),
+                                 g0.w3[r].data(), H2, inv_b, cur_lr, cfg.weight_decay,
+                                 bc1_dense, bc2_dense, 1.98f);
+            }
+            adamw_step_range(w.sm.b3.data(), adam_m.sm.b3.data(), adam_v.sm.b3.data(),
+                             g0.b3.data(), H3, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
+            adamw_step_range(w.sm.w4.data(), adam_m.sm.w4.data(), adam_v.sm.w4.data(),
+                             g0.w4.data(), H3, inv_b, cur_lr, cfg.weight_decay, bc1_dense, bc2_dense, 8.0f);
+            adamw_step_range(&w.sm.b4, &adam_m.sm.b4, &adam_v.sm.b4,
+                             &g0.b4, 1, inv_b, cur_lr, 0.0f, bc1_dense, bc2_dense);
         }
 
-        // Validation evaluation
+        flush_lazy_decay(last_lr);
+
+        // Parallel validation pass
         double val_loss_sum = 0.0;
         double val_mae_sum = 0.0;
-        for (size_t i = train_n; i < all_samples.size(); ++i) {
-            float mae = 0.0f;
-            val_loss_sum += eval_sample(all_samples[i], w, cfg.result_lambda, nullptr, &mae);
-            val_mae_sum += mae;
+        if (stats.val_samples > 0) {
+            std::vector<double> vl(static_cast<size_t>(num_threads), 0.0);
+            std::vector<double> vm(static_cast<size_t>(num_threads), 0.0);
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(num_threads));
+            for (int t = 0; t < num_threads; ++t) {
+                const size_t v0 = train_n + (stats.val_samples * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
+                const size_t v1 = train_n + (stats.val_samples * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
+                pool.emplace_back([&, t, v0, v1]() {
+                    double ls = 0.0, ms = 0.0;
+                    for (size_t i = v0; i < v1; ++i) {
+                        float mae = 0.0f;
+                        ls += forward_backward_sample(ds, i, w, cfg.result_lambda, nullptr, nullptr, nullptr, &mae);
+                        ms += mae;
+                    }
+                    vl[static_cast<size_t>(t)] = ls;
+                    vm[static_cast<size_t>(t)] = ms;
+                });
+            }
+            for (auto& th : pool) th.join();
+            for (int t = 0; t < num_threads; ++t) {
+                val_loss_sum += vl[static_cast<size_t>(t)];
+                val_mae_sum += vm[static_cast<size_t>(t)];
+            }
         }
 
         stats.final_train_loss = static_cast<float>(train_loss_sum / static_cast<double>(train_n));
@@ -426,50 +793,59 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         w = best_w;
         stats.final_val_loss = best_val_loss;
         stats.final_val_mae_cp = best_val_mae;
-        std::cout << "[TrainNNUE-v3] Exporting best checkpoint from epoch " << best_epoch
+        std::cout << "[TrainNNUE-v4] Exporting best checkpoint from epoch " << best_epoch
                   << " (val_loss=" << std::fixed << std::setprecision(5) << best_val_loss
                   << ", val_mae=" << std::setprecision(1) << best_val_mae << " cp)\n" << std::flush;
     }
 
-    // Fuse Virtual Factorizer (w_global + w_bucket) and quantize to pure-integer SHOGINN3 format
-    NnueNetwork net;
+    // Fuse 3-level virtual factorizer (w_global + w_region + w_hkp) into pure-integer SHOGINN4
+    NnueNetwork net(4);
     const float qa = static_cast<float>(NnueNetwork::QA);
     const float qb = static_cast<float>(NnueNetwork::QB);
     const float qc = static_cast<float>(NnueNetwork::QC);
 
-    for (int b = 0; b < NUM_BUCKETS; ++b) {
+    for (int k = 0; k < NUM_BUCKETS; ++k) {
+        const int reg = NnueNetwork::hkp_region_bucket(k);
         for (int f = 0; f < BASE_DIM; ++f) {
-            const size_t dst_row = static_cast<size_t>(b * BASE_DIM + f) * H1;
+            const size_t dst_row = static_cast<size_t>(k * BASE_DIM + f) * H1;
+            const size_t r_row = static_cast<size_t>(reg * BASE_DIM + f) * H1;
             const size_t g_row = static_cast<size_t>(f) * H1;
             for (int i = 0; i < H1; ++i) {
-                const float fused = w.w_global[g_row + i] + w.w_bucket[dst_row + i];
+                const float fused = w.sm.w_global[g_row + i] + w.w_region[r_row + i] + w.w_hkp[dst_row + i];
                 const int32_t q = static_cast<int32_t>(std::lround(fused * qa));
                 net.ft_weights[dst_row + i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
             }
         }
     }
     for (int i = 0; i < H1; ++i) {
-        const int32_t q = static_cast<int32_t>(std::lround(w.b1[i] * qa));
+        const int32_t q = static_cast<int32_t>(std::lround(w.sm.b1[i] * qa));
         net.ft_bias[i] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
     }
     for (int j = 0; j < H2; ++j) {
-        for (int k = 0; k < 2 * H1; ++k) {
-            const int32_t q = static_cast<int32_t>(std::lround(w.w2[j][k] * qb));
-            net.l1_weights[j][k] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        for (int c = 0; c < 2 * H1; ++c) {
+            const int32_t q = static_cast<int32_t>(std::lround(w.sm.w2[j][c] * qb));
+            net.l1_weights[j][c] = static_cast<int8_t>(std::clamp(q, -127, 127));
         }
-        net.l1_bias[j] = static_cast<int32_t>(std::lround(w.b2[j] * qa * qb));
+        net.l1_bias[j] = static_cast<int32_t>(std::lround(w.sm.b2[j] * qa * qb));
     }
-    for (int j = 0; j < H2; ++j) {
-        const int32_t q = static_cast<int32_t>(std::lround(w.w3[j] * qc));
-        net.l2_weights[j] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    for (int r = 0; r < H3; ++r) {
+        for (int j = 0; j < H2; ++j) {
+            const int32_t q = static_cast<int32_t>(std::lround(w.sm.w3[r][j] * qb));
+            net.l2_weights_hidden[r][j] = static_cast<int8_t>(std::clamp(q, -127, 127));
+        }
+        net.l2_bias_hidden[r] = static_cast<int32_t>(std::lround(w.sm.b3[r] * qa * qb));
     }
-    net.l2_bias = static_cast<int32_t>(std::lround(w.b3 * qa * qc));
+    for (int r = 0; r < H3; ++r) {
+        const int32_t q = static_cast<int32_t>(std::lround(w.sm.w4[r] * qc));
+        net.l2_weights[r] = static_cast<int16_t>(std::clamp(q, -32000, 32000));
+    }
+    net.l2_bias = static_cast<int32_t>(std::lround(w.sm.b4 * qa * qc));
     net.loaded = true;
 
     if (!net.save(cfg.output_path)) {
         std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
     } else {
-        std::cout << "[TrainNNUE-v3] Saved fused int8/int16 SHOGINN3 weights to " << cfg.output_path << '\n';
+        std::cout << "[TrainNNUE-v4] Saved fused int8/int16 SHOGINN4 HalfKP weights to " << cfg.output_path << '\n';
     }
 
     stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

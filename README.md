@@ -17,14 +17,14 @@
   - 平手 `perft(1..6)` 完全一致および独立ブルートフォース検証済み
 - **疎結合な評価部 (`eval/`):**
   - `IEvaluator` 抽象インターフェース＋差分更新フック（`on_set_position` / `on_do_move` / `on_undo_move`）
-  - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（King-Bucketed Dual-Perspective Material-Residual NNUE `SHOGINN3`：`9玉バケット × 2,344 -> 128x2 -> 32 -> 1`、完全整数 `int16/int8` AVX2・AVX-VNNI `_mm256_dpbusd_epi32` 推論）**
+  - `material`（駒得）、`pst`（O(1) 差分更新 PSQT + 玉囲い）、**`nnue`（HalfKP + 敵玉 Dual-Perspective Material-Residual NNUE `SHOGINN4`：`81玉位置 × 1,615 -> 256x2 -> 32 -> 32 -> 1`、Lazy Accumulator 遅延差分更新＋4行並列 `int8` AVX-VNNI `_mm256_dpbusd_epi32` 推論、旧 `SHOGINN3` 形式とも完全後方互換）**
 - **疎結合な探索部 (`search/`):**
   - `alphabeta`（**Lazy SMP マルチスレッド探索**・ロックレス XOR 検証 4-way 64B 置換表・**ルート専用 `df-pn` 長手数詰みソルバ**・1手/3手詰み判定・高速王手生成 `generate_checks`・反復深化・Aspiration Windows・静止探索＋SEE・PVS・Null Move Pruning・RFP・Razoring・Futility・LMP・LMR・Killer・History — 全手法を USI `setoption` で個別 ON/OFF 可能）
   - `mcts`（PUCT Monte Carlo Tree Search — 24B ブロック型アリーナで ~100万 sims/sec・厳密な `movetime` 制御、任意の `IEvaluator` を Value 関数として利用可能）
   - `random`（ベースライン＆プロトコル検証用）
 - **自己対局データ生成 & NNUE 学習 (`learn/`):**
   - `selfplay`: マルチスレッド C++ 自己対局による高速教師データ生成（序盤ランダム手数ゆらぎ＋静穏局面フィルタ＋探索評価値＋勝敗 `.tsv` 出力）
-  - `train-nnue`: 仮想ファクタライザ（`W_global + W_bucket`）付きマルチスレッド C++ AdamW トレーナーによる量子化融合 `.nnue`（`SHOGINN3` 形式）書き出し
+  - `train-nnue`: 3階層仮想ファクタライザ（`W_global + W_region + W_hkp`）付きマルチスレッド C++ 疎 AdamW トレーナー（188万〜351万局面・3,350万パラメータを約8〜20秒/エポックで高速学習）による量子化融合 `.nnue`（`SHOGINN4` 形式・64MB）書き出し
 - **USI プロトコル & 審判モード (`usi/`, `main.cpp`):**
   - 非同期探索スレッドによる `stop` 即応、PV / 詰み距離 / `hashfull` 出力、および **USI `go mate <time|infinite>` 詰将棋探索** 対応
   - `arbiter` サブコマンドにより、Python 対局基盤へ C++ コア直結の正確なルール判定を提供
@@ -148,9 +148,9 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（250ms/局面）:**
   - `AlphaBeta`（1T）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（1T）+ `int8` AVX-VNNI King-Bucket NNUE 第4世代 (`shogi_v6_gen4.nnue`): **約 3.02M NPS（終盤最大 4.59M NPS）** / 平均到達深さ **9.00** / 戦術・詰み **4/4 (100%)**
-  - `AlphaBeta`（**8T Lazy SMP**）+ `shogi_v6_gen4.nnue`: **約 14.87〜16.95M NPS（終盤・戦術 21.17〜28.37M NPS）** / 平均到達深さ **9.10〜9.40**
-  - `AlphaBeta`（**16T Lazy SMP**）+ `SHOGINN3 NNUE`: **約 21.84M NPS（+691.8%・最大 35.54M NPS）**
+  - `AlphaBeta`（1T）+ `int8` AVX-VNNI **HalfKP NNUE (`shogi_v8_halfkp.nnue`, `SHOGINN4`)**: **約 2.04M NPS（終盤 2.49M NPS）** / 平均到達深さ **8.90** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（**8T Lazy SMP**）+ **HalfKP NNUE (`shogi_v8_halfkp.nnue`)**: **約 11.28M NPS（最大 13.37M NPS）** / 平均到達深さ **9.50** / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（1T / 8T / 16T）+ 旧 `SHOGINN3` (`shogi_v6_gen4.nnue`): **3.02M / 16.95M / 21.84M NPS**
   - `MCTS (PUCT)` + `O(1) 差分 PST`: **約 100万 sims/sec**（`movetime 1500` → `1495 ms` 厳守）
   - **`df-pn` 詰みソルバ (`go mate`):** 7手詰みを **< 1ms（792ノード）**、13手詰み（二枚飛車追い詰め）を **9ms（9,406ノード / 約 1.04M NPS）** で完全証明
 - **強さ検証（12戦型ペア開始局面）:**
@@ -160,8 +160,9 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `NNUE 第2世代 (shogi_v4_gen2.nnue, 126万局面)` vs `NNUE 第1世代`（100ms/手・48局）: **+39 -7 =2（83.3%、+279.6 ± 144.0 Elo、SPRT `H1_ACCEPTED`）**
   - `NNUE 第2世代 (shogi_v4_gen2.nnue)` vs `PST`（100ms/手・24局）: **+17 -7 =0（70.8%、+154.1 Elo）**
   - `NNUE 第3世代 (shogi_v5_gen3.nnue, +1.5万局@7kノード)` vs `NNUE 第2世代`（100ms/手）: **+16 -4 =1（78.6%、+225.7 Elo、開幕10連勝で SPRT `LLR=+2.99` 到達）**
-  - **`NNUE 第4世代 (shogi_v6_gen4.nnue, +1.5万局@8kノード / 直近2世代188万局面)` vs `NNUE 第3世代`（100ms/手・96局）: +61 -33 =2（64.6%、+104.4 ± 73.2 Elo）**
-  - **`NNUE 第4世代 (shogi_v6_gen4.nnue)` vs `PST`（100ms/手・24局）: +22 -2 =0（91.7%、+416.6 Elo）**
+  - `NNUE 第4世代 (shogi_v6_gen4.nnue, SHOGINN3)` vs `NNUE 第3世代`（100ms/手・96局）: **+61 -33 =2（64.6%、+104.4 ± 73.2 Elo）**
+  - **`HalfKP NNUE 第5世代 (shogi_v8_halfkp.nnue, SHOGINN4, +1.5万局@8k / 351万局面)` vs `SHOGINN3 第4世代`（100ms/手・96局）: +56 -39 =1（58.9%、+62.2 Elo / Gen5計192局で +111 -78 =3, +60.4 ± 49.5 Elo）**
+  - `NNUE 第4世代 (shogi_v6_gen4.nnue)` vs `PST`（100ms/手・24局）: **+22 -2 =0（91.7%、+416.6 Elo）**
   - **`Lazy SMP 8スレッド` vs `1スレッド`（100ms/手）: +9 -0 =0（100%、SPRT `LLR=+4.64 → H1_ACCEPTED`）**
 
 ---

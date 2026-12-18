@@ -311,66 +311,74 @@ TEST(SearcherTest, TranspositionTableReducesNodesAtFixedDepth) {
 }
 
 TEST(NnueTest, SaveLoadAndIncrementalAccumulatorMatchesFullRefresh) {
-    // Build a deterministic non-zero random SHOGINN3 (King-Bucketed int8) network and save/load it
-    NnueNetwork net;
-    std::mt19937 rng(777);
-    std::uniform_int_distribution<int> ft_dist(-40, 40);
-    std::uniform_int_distribution<int> l1_dist(-127, 127);
-    std::uniform_int_distribution<int> l1b_dist(-2000, 2000);
-    std::uniform_int_distribution<int> l2_dist(-120, 120);
+    // Verify BOTH SHOGINN4 (HalfKP 81x1615 -> 256x2 -> 32 -> 32 -> 1) and legacy SHOGINN3
+    for (uint32_t ver : {4U, 3U}) {
+        NnueNetwork net(ver);
+        std::mt19937 rng(777 + ver);
+        std::uniform_int_distribution<int> ft_dist(-35, 35);
+        std::uniform_int_distribution<int> l1_dist(-127, 127);
+        std::uniform_int_distribution<int> l1b_dist(-2000, 2000);
+        std::uniform_int_distribution<int> l2_dist(-120, 120);
 
-    for (auto& x : net.ft_weights) x = static_cast<int16_t>(ft_dist(rng));
-    for (auto& x : net.ft_bias) x = static_cast<int16_t>(ft_dist(rng));
-    for (auto& row : net.l1_weights) {
-        for (auto& x : row) x = static_cast<int8_t>(l1_dist(rng));
-    }
-    for (auto& x : net.l1_bias) x = l1b_dist(rng);
-    for (auto& x : net.l2_weights) x = static_cast<int16_t>(l2_dist(rng));
-    net.l2_bias = 150;
-    net.loaded = true;
-
-    const std::string tmp_path = "/tmp/shogi_ai_test_weights_v3.nnue";
-    ASSERT_TRUE(net.save(tmp_path));
-
-    NnueEvaluator inc_eval;
-    NnueEvaluator full_eval;
-    ASSERT_TRUE(inc_eval.load_weights(tmp_path));
-    ASSERT_TRUE(full_eval.load_weights(tmp_path));
-
-    // Position 1: Complex midgame with hands, captures, promotions, drops
-    // Position 2: Black King at 4g (bucket 7) can step to 3g (bucket 6) and 4f (bucket 4) -> tests bucket refresh!
-    const std::vector<std::string> sfens = {
-        "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
-        "4k4/9/9/9/9/9/5K3/9/9 b G 1",
-    };
-
-    for (const auto& sfen : sfens) {
-        Position pos;
-        StateInfo st;
-        ASSERT_TRUE(pos.set_sfen(sfen, st));
-
-        inc_eval.on_set_position(pos);
-        EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
-        // Exact bit-for-bit parity between AVX2/AVX-VNNI SIMD and scalar reference
-        EXPECT_EQ(inc_eval.evaluate(pos), inc_eval.forward_scalar_debug(pos));
-
-        MoveList moves;
-        generate_legal(pos, moves);
-        StateInfo st1;
-        for (Move m : moves) {
-            pos.do_move(m, st1);
-            inc_eval.on_do_move(pos, m);
-            EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos))
-                << "NNUE v3 incremental mismatch after " << m.to_usi();
-            EXPECT_EQ(inc_eval.evaluate(pos), inc_eval.forward_scalar_debug(pos))
-                << "NNUE v3 SIMD vs scalar mismatch after " << m.to_usi();
-            inc_eval.on_undo_move(pos, m);
-            pos.undo_move(m);
+        for (auto& x : net.ft_weights) x = static_cast<int16_t>(ft_dist(rng));
+        for (int i = 0; i < net.h1; ++i) net.ft_bias[i] = static_cast<int16_t>(ft_dist(rng));
+        for (auto& row : net.l1_weights) {
+            for (int i = 0; i < 2 * net.h1; ++i) row[i] = static_cast<int8_t>(l1_dist(rng));
         }
-        EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
-    }
+        for (auto& x : net.l1_bias) x = l1b_dist(rng);
+        if (ver == 4U) {
+            for (auto& row : net.l2_weights_hidden) {
+                for (auto& x : row) x = static_cast<int8_t>(l1_dist(rng));
+            }
+            for (auto& x : net.l2_bias_hidden) x = l1b_dist(rng);
+        }
+        for (auto& x : net.l2_weights) x = static_cast<int16_t>(l2_dist(rng));
+        net.l2_bias = 150;
+        net.loaded = true;
 
-    std::remove(tmp_path.c_str());
+        const std::string tmp_path = "/tmp/shogi_ai_test_weights_v" + std::to_string(ver) + ".nnue";
+        ASSERT_TRUE(net.save(tmp_path));
+
+        NnueEvaluator inc_eval;
+        NnueEvaluator full_eval;
+        ASSERT_TRUE(inc_eval.load_weights(tmp_path));
+        ASSERT_TRUE(full_eval.load_weights(tmp_path));
+
+        // Position 1: Complex midgame with hands, captures, promotions, drops, and both Kings
+        // Position 2: King movement position (tests both own-king refresh AND enemy-king O(1) update)
+        const std::vector<std::string> sfens = {
+            "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
+            "4k4/9/9/9/9/9/5K3/9/9 b G 1",
+        };
+
+        for (const auto& sfen : sfens) {
+            Position pos;
+            StateInfo st;
+            ASSERT_TRUE(pos.set_sfen(sfen, st));
+
+            inc_eval.on_set_position(pos);
+            EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
+            // Exact bit-for-bit parity between AVX2/AVX-VNNI SIMD and scalar reference
+            EXPECT_EQ(inc_eval.evaluate(pos), inc_eval.forward_scalar_debug(pos));
+
+            MoveList moves;
+            generate_legal(pos, moves);
+            StateInfo st1;
+            for (Move m : moves) {
+                pos.do_move(m, st1);
+                inc_eval.on_do_move(pos, m);
+                EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos))
+                    << "NNUE v" << ver << " incremental mismatch after " << m.to_usi();
+                EXPECT_EQ(inc_eval.evaluate(pos), inc_eval.forward_scalar_debug(pos))
+                    << "NNUE v" << ver << " SIMD vs scalar mismatch after " << m.to_usi();
+                inc_eval.on_undo_move(pos, m);
+                pos.undo_move(m);
+            }
+            EXPECT_EQ(inc_eval.evaluate(pos), full_eval.evaluate(pos));
+        }
+
+        std::remove(tmp_path.c_str());
+    }
 }
 
 TEST(SearcherTest, MctsFindsLegalMoveAndMateIn1) {

@@ -10,59 +10,92 @@
 
 namespace shogi {
 
-// King-Bucketed Dual-Perspective Material-Residual Shogi NNUE (SHOGINN3)
-// Architecture: (9 king buckets * 2344) -> 128x2 (int16 FT) -> 32 (int8 AVX2/VNNI) -> 1 (int16)
-// - 3x3 King buckets capture Shogi castle/enclosure geometry (矢倉/美濃/穴熊/居玉/入玉)
-// - 100% pure-integer AVX2 / AVX-VNNI forward pass (zero float ops in inference)
-// - O(1) incremental accumulator on >97% of moves; single-perspective refresh on bucket change
+// Dual-Perspective Material-Residual Shogi NNUE supporting both:
+//   - SHOGINN4 (HalfKP + Enemy King): (81 king squares * 1615) -> 256x2 -> 32 -> 32 -> 1
+//   - SHOGINN3 (legacy 3x3 King-Bucketed): (9 king buckets * 2344) -> 128x2 -> 32 -> 1
+// 100% pure-integer AVX2 / AVX-VNNI forward pass with zero heap allocation in incremental updates.
 struct NnueNetwork {
-    static constexpr int BOARD_FEATS = 2 * 14 * SQ_NB; // 2268
-    static constexpr int HAND_FEATS_PER_SIDE = 38;     // P:18, L:4, N:4, S:4, B:2, R:2, G:4
-    static constexpr int BASE_DIM = BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 2344
-    static constexpr int NUM_BUCKETS = 9;              // 3x3 king grid
-    static constexpr int INPUT_DIM = NUM_BUCKETS * BASE_DIM; // 21096
-    static constexpr int H1 = 128;
+    static constexpr int HAND_FEATS_PER_SIDE = 38; // P:18, L:4, N:4, S:4, B:2, R:2, G:4
+
+    // --- SHOGINN3 (legacy v3) dimensions ---
+    static constexpr int V3_BOARD_FEATS = 2 * 14 * SQ_NB; // 2268
+    static constexpr int V3_BASE_DIM = V3_BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 2344
+    static constexpr int V3_BUCKETS = 9;
+    static constexpr int V3_INPUT_DIM = V3_BUCKETS * V3_BASE_DIM; // 21096
+    static constexpr int V3_H1 = 128;
+
+    // --- SHOGINN4 (HalfKP v4) dimensions ---
+    // 9 merged non-king board piece types (P,L,N,S,G/+P/+L/+N/+S,B,R,H,D) * 2 colors + 1 enemy King
+    static constexpr int V4_BOARD_FEATS = (2 * 9 + 1) * SQ_NB; // 1539
+    static constexpr int V4_BASE_DIM = V4_BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 1615
+    static constexpr int V4_BUCKETS = SQ_NB; // 81 exact oriented king squares
+    static constexpr int V4_INPUT_DIM = V4_BUCKETS * V4_BASE_DIM; // 130815
+    static constexpr int V4_H1 = 256;
+
+    // Shared upper-layer widths and max capacities
+    static constexpr int H1_MAX = V4_H1; // 256
     static constexpr int H2 = 32;
+    static constexpr int H3 = 32;
+
+    // Legacy aliases pointing to v4 defaults
+    static constexpr int BASE_DIM = V4_BASE_DIM;
+    static constexpr int NUM_BUCKETS = V4_BUCKETS;
+    static constexpr int INPUT_DIM = V4_INPUT_DIM;
+    static constexpr int H1 = V4_H1;
 
     // Pure-integer quantization constants (guaranteed overflow-free in maddubs/dpbusd)
-    static constexpr int16_t QA = 127; // FT activation range [0, 127] (uint8_t)
-    static constexpr int32_t QB = 64;  // L1 weight scale (int8_t in [-127, 127])
-    static constexpr int32_t QC = 64;  // L2 weight scale (int16_t)
+    static constexpr int16_t QA = 127; // ClippedReLU activation range [0, 127] (uint8_t)
+    static constexpr int32_t QB = 64;  // Hidden int8 weight scale ([-127, 127])
+    static constexpr int32_t QC = 64;  // Output int16 weight scale
     static constexpr float OUTPUT_SCALE = 400.0f;
 
-    // Layer 1 (Feature Transformer): int16 weights/biases
-    std::vector<int16_t> ft_weights; // INPUT_DIM * H1
-    alignas(32) std::array<int16_t, H1> ft_bias{};
+    uint32_t version = 4; // 3 = SHOGINN3, 4 = SHOGINN4
+    int h1 = V4_H1;
+    int num_buckets = V4_BUCKETS;
+    int base_dim = V4_BASE_DIM;
 
-    // Layer 2: (2 * H1) -> H2 (quantized int8 weights, int32 biases scaled by QA * QB)
-    alignas(32) std::array<std::array<int8_t, 2 * H1>, H2> l1_weights{};
+    // Feature Transformer: (num_buckets * base_dim) * h1 int16 weights + bias
+    std::vector<int16_t> ft_weights;
+    alignas(32) std::array<int16_t, H1_MAX> ft_bias{};
+
+    // Layer 1: (2 * h1) -> H2 (int8 weights, int32 bias scaled by QA * QB)
+    alignas(32) std::array<std::array<int8_t, 2 * H1_MAX>, H2> l1_weights{};
     alignas(32) std::array<int32_t, H2> l1_bias{};
 
-    // Layer 3: H2 -> 1 (quantized int16 weights scaled by QC, int32 bias scaled by QA * QC)
+    // Layer 2 (SHOGINN4 only): H2 (32) -> H3 (32) (int8 weights, int32 bias scaled by QA * QB)
+    alignas(32) std::array<std::array<int8_t, H2>, H3> l2_weights_hidden{};
+    alignas(32) std::array<int32_t, H3> l2_bias_hidden{};
+
+    // Output layer: 32 -> 1 (int16 weights scaled by QC, int32 bias scaled by QA * QC)
     alignas(32) std::array<int16_t, H2> l2_weights{};
     int32_t l2_bias = 0;
 
     bool loaded = false;
 
-    NnueNetwork();
-    void init_zero();
+    explicit NnueNetwork(uint32_t ver = 4);
+    void init_zero(uint32_t ver = 4);
     bool save(const std::string& path) const;
     bool load(const std::string& path);
 
-    // King bucket index in [0..8] for perspective `persp` (3x3 board grid)
-    static int king_bucket(Color perspective, Square king_sq);
-
-    // Base feature index in [0..BASE_DIM-1] (bucket-independent)
-    static int base_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq);
-    static int base_hand_feature(Color perspective, Color hand_color, PieceType pt, int count_1based);
-
-    // Bucketed feature index in [0..INPUT_DIM-1]
-    static int bucketed_feature(int bucket, int base_feat) {
-        return bucket * BASE_DIM + base_feat;
+    // --- SHOGINN4 (HalfKP) feature indexing ---
+    static int hkp_king_bucket(Color perspective, Square king_sq); // [0..80]
+    static int hkp_region_bucket(int king_bucket_0_80);            // [0..8] 3x3 region for factorizer
+    static int hkp_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq); // -1 for own king
+    static int hkp_hand_feature(Color perspective, Color hand_color, PieceType pt, int count_1based);
+    static int hkp_feature(int bucket, int base_feat) {
+        return bucket * V4_BASE_DIM + base_feat;
     }
+    static int extract_hkp_base_features(const Position& pos, Color perspective, int* out_buf);
+    static int extract_hkp_features(const Position& pos, Color perspective, int* out_buf);
 
-    static void extract_base_features(const Position& pos, Color perspective, std::vector<int>& out);
-    static void extract_features(const Position& pos, Color perspective, std::vector<int>& out);
+    // --- SHOGINN3 (legacy 3x3) feature indexing ---
+    static int v3_king_bucket(Color perspective, Square king_sq); // [0..8]
+    static int v3_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq);
+    static int v3_hand_feature(Color perspective, Color hand_color, PieceType pt, int count_1based);
+    static int v3_feature(int bucket, int base_feat) {
+        return bucket * V3_BASE_DIM + base_feat;
+    }
+    static int extract_v3_features(const Position& pos, Color perspective, int* out_buf);
 };
 
 class NnueEvaluator final : public IEvaluator {
@@ -86,20 +119,26 @@ public:
 
 private:
     struct Accumulator {
-        alignas(32) std::array<int16_t, NnueNetwork::H1> v[COLOR_NB];
+        alignas(32) std::array<int16_t, NnueNetwork::H1_MAX> v[COLOR_NB];
         int bucket[COLOR_NB] = {0, 0};
         Key piece_key = 0;
+        bool computed[COLOR_NB] = {false, false};
+        Move dirty_move = Move::none();
+        Color dirty_us = BLACK;
+        uint8_t dirty_drop_prev_cnt = 0;
+        uint8_t dirty_cap_new_cnt = 0;
     };
 
     void refresh_perspective(const Position& pos, Color persp, Accumulator& acc) const;
     void refresh_accumulator(const Position& pos, Accumulator& acc) const;
+    void ensure_computed(const Position& pos) const;
+    void apply_dirty_move(const Accumulator& prev, Accumulator& cur, Color persp) const;
     void add_feature(int16_t* acc, int feat_idx) const;
-    void sub_feature(int16_t* acc, int feat_idx) const;
     Score forward_from_accumulator(const Accumulator& acc, Color side_to_move) const;
 
     std::shared_ptr<const NnueNetwork> net_;
     static constexpr int STACK_SIZE = 256;
-    std::vector<Accumulator> stack_;
+    mutable std::vector<Accumulator> stack_;
     int top_ = -1;
 };
 
