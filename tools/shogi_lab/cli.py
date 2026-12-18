@@ -162,8 +162,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_oe.add_argument("--referee", type=Path, default=None, help="Optional external USI referee engine (e.g. YaneuraOu)")
     p_oe.add_argument("--referee-opt", action="append", help="USI option for referee (Key=Value)")
     p_oe.add_argument("--referee-nodes", type=int, default=None)
-    p_oe.add_argument("--referee-movetime", type=int, default=100)
+    p_oe.add_argument("--referee-movetime", type=int, default=None)
     p_oe.add_argument("--referee-depth", type=int, default=None)
+    p_oe.add_argument("--referee-cache", type=Path, default=None, help="JSON cache for deterministic referee scores")
+    p_oe.add_argument("--compare", type=Path, default=None, help="Baseline opening eval JSON for paired significance tests")
     p_oe.add_argument("--out", type=Path, default=None)
 
     # --- selfplay subcommand ---
@@ -393,6 +395,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             referee_nodes=args.referee_nodes,
             referee_movetime_ms=args.referee_movetime,
             referee_depth=args.referee_depth,
+            referee_cache_path=args.referee_cache,
+            compare_path=args.compare,
             out_json=out_json,
         )
         return 0

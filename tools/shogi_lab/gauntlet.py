@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from shogi_lab.match_runner import EngineSpec, TimeControl, load_openings, run_match
+from shogi_lab.match_runner import EngineSpec, TimeControl, _git_commit, load_openings, run_match
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 
 def _resolve_option_paths(options: Dict[str, str], repo_root: Path) -> Dict[str, str]:
     resolved: Dict[str, str] = {}
     for k, v in options.items():
-        if k == "EvalFile" and v:
+        if k in ("EvalFile", "BookFile") and v:
             p = Path(v)
             if not p.is_absolute():
                 p = (repo_root / p).resolve()
@@ -23,17 +32,39 @@ def _resolve_option_paths(options: Dict[str, str], repo_root: Path) -> Dict[str,
     return resolved
 
 
-def load_anchors(anchors_path: Path, repo_root: Path, engine_path: Path) -> List[Dict[str, object]]:
+def load_anchors(anchors_path: Path, repo_root: Path, fallback_engine: Path) -> List[Dict[str, object]]:
     raw = json.loads(anchors_path.read_text(encoding="utf-8"))
+    default_anchor_eng_raw = raw.get("anchor_engine")
+    default_anchor_eng: Optional[Path] = None
+    if default_anchor_eng_raw:
+        p = Path(default_anchor_eng_raw)
+        if not p.is_absolute():
+            p = (repo_root / p).resolve()
+        if p.exists():
+            default_anchor_eng = p
+        else:
+            print(
+                f"[WARN] Frozen anchor_engine not found at {p}; falling back to {fallback_engine}",
+                flush=True,
+            )
+
     out: List[Dict[str, object]] = []
     for item in raw.get("anchors", []):
         opts = _resolve_option_paths(dict(item.get("options", {})), repo_root)
+        eng_path = default_anchor_eng or fallback_engine
+        if item.get("engine"):
+            ep = Path(item["engine"])
+            if not ep.is_absolute():
+                ep = (repo_root / ep).resolve()
+            if ep.exists():
+                eng_path = ep
         out.append(
             {
                 "id": item["id"],
                 "name": item["name"],
                 "description": item.get("description", ""),
-                "spec": EngineSpec(name=item["name"], path=engine_path, options=opts),
+                "frozen": eng_path.resolve() != fallback_engine.resolve(),
+                "spec": EngineSpec(name=item["name"], path=eng_path, options=opts),
             }
         )
     return out
@@ -128,10 +159,32 @@ def run_gauntlet(
             }
         )
 
+    git_rev = _git_commit(repo_root)
+    if git_rev.endswith("-dirty"):
+        print(
+            f"[WARN] Running gauntlet on dirty git working tree ({git_rev}). "
+            f"Commit changes before recording official benchmark results.",
+            flush=True,
+        )
+
     gauntlet_summary: Dict[str, object] = {
         "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-        "candidate": {"name": cand_spec.name, "path": str(cand_spec.path), "options": cand_spec.options},
+        "git_commit": git_rev,
+        "candidate": {
+            "name": cand_spec.name,
+            "path": str(cand_spec.path),
+            "sha256": _file_sha256(cand_spec.path) if cand_spec.path.exists() else None,
+            "options": cand_spec.options,
+        },
         "anchors_file": str(anchors_path),
+        "anchor_engines": {
+            str(item["id"]): {
+                "path": str(item["spec"].path),  # type: ignore[union-attr]
+                "sha256": _file_sha256(item["spec"].path) if item["spec"].path.exists() else None,  # type: ignore[union-attr]
+                "frozen": bool(item.get("frozen", False)),
+            }
+            for item in anchors
+        },
         "openings_file": str(openings_path),
         "openings_pool": len(openings),
         "games_per_anchor": games_per_anchor,

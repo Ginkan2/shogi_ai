@@ -1,5 +1,7 @@
 {
-  "description": "Fixed anchor opponents for reproducible non-chained strength evaluation.",
+  "description": "Fixed anchor opponents using a frozen engine binary for reproducible non-chained strength evaluation.",
+  "anchor_engine": "tools/anchors/shogi_engine_anchor",
+  "anchor_engine_sha256": "0266effcbddd9f20",
   "default_openings": "data/openings/floodgate_500.sfen",
   "anchors": [
     {

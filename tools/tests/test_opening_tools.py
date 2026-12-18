@@ -5,7 +5,8 @@ from __future__ import annotations
 import unittest
 
 from shogi_lab.csa_parser import parse_csa_text
-from shogi_lab.opening_eval import _summarize_bucket
+from shogi_lab.opening_eval import _summarize_bucket, compare_opening_reports
+from shogi_lab.usi_client import parse_info_line
 
 SAMPLE_CSA = """\
 V2.2
@@ -81,6 +82,51 @@ PI
         self.assertAlmostEqual(s["median_cp_loss"], 85.0)
         self.assertAlmostEqual(s["blunder_100cp_rate"], 0.50)
         self.assertAlmostEqual(s["blunder_200cp_rate"], 0.25)
+
+    def test_paired_comparison_detects_significant_cp_loss_improvement(self) -> None:
+        base_samples = []
+        cand_samples = []
+        for i in range(40):
+            sfen = f"sfen_{i}"
+            base_samples.append(
+                {
+                    "source": f"g{i}.csa",
+                    "ply": (i % 30) + 1,
+                    "sfen": sfen,
+                    "exact_hit": (i % 4 == 0),
+                    "cp_loss": 80 + (i % 10) * 5,
+                }
+            )
+            cand_samples.append(
+                {
+                    "source": f"g{i}.csa",
+                    "ply": (i % 30) + 1,
+                    "sfen": sfen,
+                    "exact_hit": (i % 4 == 0) or (i % 3 == 0),
+                    "cp_loss": 35 + (i % 10) * 5 + (i % 3) * 5,
+                }
+            )
+        cmp_res = compare_opening_reports(
+            {"label": "Base", "samples": base_samples},
+            {"label": "Cand", "samples": cand_samples},
+        )
+        ov = cmp_res["overall"]
+        self.assertEqual(ov["matched"], 40)
+        cp = ov["cp_loss"]
+        self.assertLess(cp["delta_cp_loss"], -35.0)
+        self.assertLess(cp["p_value_ttest"], 0.001)
+        self.assertLess(cp["p_value_wilcoxon"], 0.001)
+        self.assertEqual(cp["better"], 40)
+        self.assertEqual(cp["worse"], 0)
+        self.assertGreater(ov["exact_agreement"]["cand_only_hits"], 0)
+
+    def test_parse_info_line_detects_score_bound(self) -> None:
+        exact = parse_info_line("info depth 14 score cp 56 nodes 100000 pv 2g2f 8c8d")
+        self.assertEqual(exact.score_cp, 56)
+        self.assertIsNone(exact.score_bound)
+        upper = parse_info_line("info depth 14 score cp 56 upperbound nodes 100000 pv 2g2f")
+        self.assertEqual(upper.score_cp, 56)
+        self.assertEqual(upper.score_bound, "upperbound")
 
 
 if __name__ == "__main__":

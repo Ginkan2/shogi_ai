@@ -81,7 +81,7 @@ class SprtResult:
     upper_bound: float
     elo0: float
     elo1: float
-    status: str  # "H1_ACCEPTED", "H0_REJECTED", "CONTINUE"
+    status: str  # "H1_ACCEPTED", "H0_ACCEPTED", "CONTINUE"
     model: str = "trinomial"
     min_pairs: int = 0
 
@@ -207,7 +207,7 @@ def compute_pentanomial_sprt(
     elif llr >= upper:
         status = "H1_ACCEPTED"
     elif llr <= lower:
-        status = "H0_REJECTED"
+        status = "H0_ACCEPTED"
     else:
         status = "CONTINUE"
 
@@ -261,7 +261,7 @@ def compute_sprt(
     if llr >= upper:
         status = "H1_ACCEPTED"
     elif llr <= lower:
-        status = "H0_REJECTED"
+        status = "H0_ACCEPTED"
     else:
         status = "CONTINUE"
 

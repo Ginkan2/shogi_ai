@@ -14,6 +14,7 @@ class UsiInfo:
     seldepth: int = 0
     score_cp: Optional[int] = None
     score_mate: Optional[int] = None
+    score_bound: Optional[str] = None  # "lowerbound" | "upperbound" | None
     nodes: int = 0
     time_ms: int = 0
     nps: int = 0
@@ -58,6 +59,9 @@ def parse_info_line(line: str) -> UsiInfo:
                 if val not in ("+", "-"):
                     info.score_mate = int(val)
             i += 3
+            if i < len(tokens) and tokens[i] in ("lowerbound", "upperbound"):
+                info.score_bound = tokens[i]
+                i += 1
         elif tok == "pv":
             info.pv = tokens[i + 1 :]
             break
@@ -156,15 +160,22 @@ class UsiEngineClient:
         self._send(" ".join(parts))
 
         last_info: Optional[UsiInfo] = None
+        last_exact_info: Optional[UsiInfo] = None
         while True:
             line = self._readline()
             if line.startswith("info ") and not line.startswith("info string"):
-                last_info = parse_info_line(line)
+                parsed = parse_info_line(line)
+                if parsed.score_cp is not None or parsed.score_mate is not None:
+                    last_info = parsed
+                    if parsed.score_bound is None:
+                        last_exact_info = parsed
+                elif last_info is None:
+                    last_info = parsed
             elif line.startswith("bestmove "):
                 toks = line.split()
                 bestmove = toks[1] if len(toks) >= 2 else "resign"
                 ponder = toks[3] if len(toks) >= 4 and toks[2] == "ponder" else None
-                return GoResult(bestmove=bestmove, ponder=ponder, last_info=last_info)
+                return GoResult(bestmove=bestmove, ponder=ponder, last_info=last_exact_info or last_info)
 
     def close(self) -> None:
         if self.proc is not None:

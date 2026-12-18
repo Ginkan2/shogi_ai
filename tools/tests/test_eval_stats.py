@@ -55,6 +55,11 @@ class TestPentanomialStats(unittest.TestCase):
         res_big = compute_pentanomial_sprt(c_big, elo0=0.0, elo1=25.0, min_pairs=25)
         self.assertEqual(res_big.status, "H1_ACCEPTED")
 
+        # When candidate clearly fails to beat H0, SPRT accepts H0 (NOT H0_REJECTED!)
+        c_lose = PentanomialCounts(ll=40, dd_wl=15, ww=5)
+        res_lose = compute_pentanomial_sprt(c_lose, elo0=0.0, elo1=25.0, min_pairs=25)
+        self.assertEqual(res_lose.status, "H0_ACCEPTED")
+
     def test_opening_extractor_filters_deduplicates_and_caps_per_game(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tsv = Path(tmp) / "sample.tsv"
