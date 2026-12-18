@@ -182,3 +182,54 @@ TEST(MoveGenTest, MandatoryPromotionAndDeadRankDrops) {
     EXPECT_TRUE(has_usi_move(pos, "7d8b+"));
     EXPECT_FALSE(has_usi_move(pos, "7d8b"));
 }
+
+TEST(MoveGenTest, FastIsLegalAndGenerateQuietsExactParity) {
+    const char* sfens[] = {
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+        "R8/2K1S1SSk/4B4/9/9/9/9/9/1L1L1L3 b RBGSNLP3g3n17p 1",
+        "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
+        "4k4/9/4P4/9/4r4/9/4R4/9/4K4 b P 1",         // Pinned rook + pawn in hand
+        "4k4/9/9/9/9/9/4r4/9/4K4 b G 1",              // Single check
+        "4k4/9/9/9/1b2r4/9/9/9/4K4 b G 1",            // Double check
+        "3lkl3/3l1l3/4G4/9/9/9/9/9/4K4 b P 1",        // Uchifuzume
+    };
+
+    MoveList prev_legal;
+    for (const char* sfen : sfens) {
+        Position pos;
+        StateInfo st;
+        ASSERT_TRUE(pos.set_sfen(sfen, st)) << sfen;
+
+        MoveList legal;
+        generate_legal(pos, legal);
+
+        // 1) Every legal move must pass fast O(1) is_legal_move
+        for (Move m : legal) {
+            EXPECT_TRUE(is_legal_move(pos, m)) << "Legal move rejected on " << sfen << ": " << m.to_usi();
+        }
+
+        // 2) Stale moves from previous position not in legal must be rejected
+        for (Move m : prev_legal) {
+            EXPECT_EQ(is_legal_move(pos, m), legal.contains(m))
+                << "Stale move mismatch on " << sfen << ": " << m.to_usi();
+        }
+
+        // 3) When not in check, generate_captures + generate_quiets must be an exact disjoint partition of generate_legal
+        if (!pos.in_check()) {
+            MoveList caps, quiets;
+            generate_captures(pos, caps);
+            generate_quiets(pos, quiets);
+
+            EXPECT_EQ(caps.size() + quiets.size(), legal.size()) << "Partition size mismatch on " << sfen;
+            for (Move m : caps) {
+                EXPECT_TRUE(legal.contains(m)) << "Illegal capture on " << sfen << ": " << m.to_usi();
+                EXPECT_FALSE(quiets.contains(m)) << "Duplicate move in captures & quiets: " << m.to_usi();
+            }
+            for (Move m : quiets) {
+                EXPECT_TRUE(legal.contains(m)) << "Illegal quiet on " << sfen << ": " << m.to_usi();
+            }
+        }
+
+        prev_legal = legal;
+    }
+}

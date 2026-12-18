@@ -47,6 +47,14 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     static constexpr size_t HIST_FROM_NB = SQ_NB + 7;
+    static constexpr size_t CONT_HIST_SIZE = static_cast<size_t>(PIECE_TYPE_NB) * SQ_NB * PIECE_TYPE_NB * SQ_NB;
+
+    static inline size_t cont_hist_index(PieceType prev_pt, Square prev_to, PieceType cur_pt, Square cur_to) {
+        return (((static_cast<size_t>(prev_pt) * SQ_NB + static_cast<size_t>(prev_to)) * PIECE_TYPE_NB
+                 + static_cast<size_t>(cur_pt))
+                    * SQ_NB
+                + static_cast<size_t>(cur_to));
+    }
 
     // Per-thread search state for zero-contention Lazy SMP
     struct WorkerState {
@@ -55,8 +63,14 @@ private:
         std::array<std::array<Move, 2>, MAX_PLY> killers_{};
         std::array<std::array<std::array<int32_t, SQ_NB>, HIST_FROM_NB>, COLOR_NB> history_{};
         std::array<std::array<Move, SQ_NB>, PIECE_NB> countermoves_{};
+        std::array<std::array<std::array<std::array<int16_t, PIECE_TYPE_NB>, SQ_NB>, PIECE_TYPE_NB>, COLOR_NB> cap_hist_{};
+        std::unique_ptr<int16_t[]> cont_hist_;
         std::array<Score, MAX_PLY> eval_stack_{};
         std::array<Move, MAX_PLY> move_stack_{};
+
+        WorkerState() : cont_hist_(std::make_unique<int16_t[]>(CONT_HIST_SIZE)) {
+            reset_for_new_game();
+        }
 
         uint64_t nodes = 0;
         uint64_t unflushed_nodes = 0;
@@ -77,6 +91,14 @@ private:
                 for (auto& f : c) f.fill(0);
             }
             for (auto& p : countermoves_) p.fill(Move::none());
+            for (auto& c : cap_hist_) {
+                for (auto& pt : c) {
+                    for (auto& sq : pt) sq.fill(0);
+                }
+            }
+            if (cont_hist_) {
+                std::fill_n(cont_hist_.get(), CONT_HIST_SIZE, int16_t{0});
+            }
             eval_stack_.fill(SCORE_INFINITE);
             move_stack_.fill(Move::none());
         }
@@ -107,12 +129,16 @@ private:
                   Score alpha, Score beta, bool allow_null, Move root_pv_hint = Move::none(),
                   Move excluded_move = Move::none());
 
-    Score qsearch(WorkerState& w, Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta);
+    Score qsearch(WorkerState& w, Position& pos, IEvaluator& eval, int ply, Score alpha, Score beta, int qply = 0);
 
     int score_move(const WorkerState& w, const Position& pos, Color us, Move m, Move tt_move,
-                   Move countermove, int ply) const;
+                   Move countermove, Move prev_move, int ply) const;
+    int score_quiet_move(const WorkerState& w, Color us, Move m, Move countermove, Move prev_move, int ply) const;
+    int score_capture_move(const WorkerState& w, Color us, Move m) const;
     void update_quiet_heuristics(WorkerState& w, Color us, Move m, Move prev_move,
                                  const Move* quiets_tried, int quiets_count, int depth, int ply);
+    void update_capture_heuristics(WorkerState& w, Color us, Move m,
+                                   const Move* caps_tried, int caps_count, int depth);
 
     void flush_nodes(WorkerState& w);
     bool should_stop(WorkerState& w, bool is_main);

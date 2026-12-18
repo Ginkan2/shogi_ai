@@ -61,6 +61,7 @@ struct SearchConfig {
     int mate_solver_nodes = 15000;
     bool use_futility = true;
     bool use_search_v2 = false; // Experimental; opt-in via UseSearchV2 until statistically proven
+    bool use_search_v3 = true;  // Staged MoveGen, qsearch TT+mate1, Cont/Cap History, ProbCut, CheckExt
     uint64_t rng_seed = 0; // 0 = non-deterministic seed
 };
 

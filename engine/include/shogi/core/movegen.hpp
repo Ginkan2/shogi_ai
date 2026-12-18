@@ -50,6 +50,10 @@ void generate_legal(const Position& pos, MoveList& list);
 // Precondition: !pos.in_check() (when in check, use generate_legal for evasions).
 void generate_captures(const Position& pos, MoveList& list);
 
+// Generate strictly legal quiet moves (non-capturing, non-promoting board moves + drops).
+// Precondition: !pos.in_check(). Forms an exact disjoint partition of generate_legal with generate_captures.
+void generate_quiets(const Position& pos, MoveList& list);
+
 // Generate all strictly legal checking moves (direct checks, discovered checks, and drops).
 // Works whether or not pos.in_check() is currently true (including counter-checks).
 void generate_checks(const Position& pos, MoveList& list);

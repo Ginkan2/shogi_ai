@@ -255,6 +255,65 @@ void generate_captures_for_color(const Position& pos, MoveList& list) {
     gen_tactical(DRAGON,     [&](Square sq) { return bb::dragon_attacks(sq, occ); });
 }
 
+template <Color Us>
+void generate_quiets_for_color(const Position& pos, MoveList& list) {
+    list.clear();
+
+    constexpr Color Them = ~Us;
+    const Square ksq = pos.king_square(Us);
+    const Bitboard occ = pos.occupied();
+    const Bitboard pinned = pos.pinned(Us);
+    const Bitboard empty = pos.empty_bb();
+
+    // 1. King quiet moves (empty squares not attacked by Them)
+    if (ksq != SQ_NONE) {
+        const Bitboard occ_no_king = occ ^ bb::square_bb(ksq);
+        Bitboard targets = bb::king_attacks(ksq) & empty;
+        while (targets.any()) {
+            const Square to = targets.pop_lsb();
+            if (pos.attackers_to(Them, to, occ_no_king).none()) {
+                list.push(Move::make_move(ksq, to, make_piece(Us, KING), NO_PIECE, false));
+            }
+        }
+    }
+
+    // 2. Non-king quiet non-promoting board moves
+    auto gen_quiet = [&](PieceType pt, auto attack_fn) {
+        const Piece moved = make_piece(Us, pt);
+        Bitboard bb_pieces = pos.pieces(Us, pt);
+        while (bb_pieces.any()) {
+            const Square from = bb_pieces.pop_lsb();
+            Bitboard att = attack_fn(from) & empty;
+            if (pinned.test(from)) {
+                att &= bb::line_bb(ksq, from);
+            }
+            while (att.any()) {
+                const Square to = att.pop_lsb();
+                if (!must_promote(Us, pt, to)) {
+                    list.push(Move::make_move(from, to, moved, NO_PIECE, false));
+                }
+            }
+        }
+    };
+
+    gen_quiet(PAWN,   [&](Square sq) { return bb::pawn_attacks(Us, sq); });
+    gen_quiet(LANCE,  [&](Square sq) { return bb::lance_attacks(Us, sq, occ); });
+    gen_quiet(KNIGHT, [&](Square sq) { return bb::knight_attacks(Us, sq); });
+    gen_quiet(SILVER, [&](Square sq) { return bb::silver_attacks(Us, sq); });
+    gen_quiet(BISHOP, [&](Square sq) { return bb::bishop_attacks(sq, occ); });
+    gen_quiet(ROOK,   [&](Square sq) { return bb::rook_attacks(sq, occ); });
+    gen_quiet(GOLD,       [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_quiet(PRO_PAWN,   [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_quiet(PRO_LANCE,  [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_quiet(PRO_KNIGHT, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_quiet(PRO_SILVER, [&](Square sq) { return bb::gold_attacks(Us, sq); });
+    gen_quiet(HORSE,      [&](Square sq) { return bb::horse_attacks(sq, occ); });
+    gen_quiet(DRAGON,     [&](Square sq) { return bb::dragon_attacks(sq, occ); });
+
+    // 3. Drops onto empty squares
+    generate_drops<Us>(pos, empty, list);
+}
+
 } // namespace
 
 void generate_legal(const Position& pos, MoveList& list) {
@@ -270,6 +329,14 @@ void generate_captures(const Position& pos, MoveList& list) {
         generate_captures_for_color<BLACK>(pos, list);
     } else {
         generate_captures_for_color<WHITE>(pos, list);
+    }
+}
+
+void generate_quiets(const Position& pos, MoveList& list) {
+    if (pos.side_to_move() == BLACK) {
+        generate_quiets_for_color<BLACK>(pos, list);
+    } else {
+        generate_quiets_for_color<WHITE>(pos, list);
     }
 }
 
@@ -618,9 +685,79 @@ Move find_mate_in_1(const Position& pos) {
 
 bool is_legal_move(const Position& pos, Move m) {
     if (m.is_none()) return false;
-    MoveList list;
-    generate_legal(pos, list);
-    return list.contains(m);
+    const Square to = m.to();
+    if (to >= SQ_NB) return false;
+
+    const Color us = pos.side_to_move();
+    const Color them = ~us;
+    const Piece moved = m.moved_piece();
+    if (moved == NO_PIECE || color_of(moved) != us) return false;
+
+    const Square our_ksq = pos.king_square(us);
+    const bool in_check = pos.in_check();
+    const Bitboard checkers = pos.checkers();
+
+    if (m.is_drop()) {
+        if (m.is_promote() || m.captured_piece() != NO_PIECE) return false;
+        const PieceType pt = m.drop_piece_type();
+        if (pt < PAWN || pt > GOLD || type_of(moved) != pt) return false;
+        if (!pos.hand(us).has(pt)) return false;
+        if (pos.piece_on(to) != NO_PIECE) return false;
+        if (must_promote(us, pt, to)) return false;
+
+        if (in_check) {
+            if (checkers.more_than_one()) return false;
+            if (our_ksq == SQ_NONE) return false;
+            if (!bb::between_bb(our_ksq, checkers.lsb()).test(to)) return false;
+        }
+        if (pt == PAWN) {
+            if ((pos.pieces(us, PAWN) & bb::file_bb(file_of(to))).any()) return false;
+            const Square them_ksq = pos.king_square(them);
+            if (them_ksq != SQ_NONE && bb::pawn_attacks(them, them_ksq).test(to)) {
+                if (pos.is_pawn_drop_mate(to)) return false;
+            }
+        }
+        return true;
+    }
+
+    const Square from = m.from();
+    if (from >= SQ_NB || from == to) return false;
+    if (pos.piece_on(from) != moved) return false;
+
+    const Piece cap = m.captured_piece();
+    if (pos.piece_on(to) != cap) return false;
+    if (cap != NO_PIECE && color_of(cap) != them) return false;
+
+    const PieceType pt = type_of(moved);
+    if (m.is_promote()) {
+        if (!can_promote(pt)) return false;
+        if (!is_promotion_zone(us, from) && !is_promotion_zone(us, to)) return false;
+    } else {
+        if (must_promote(us, pt, to)) return false;
+    }
+
+    const Bitboard occ = pos.occupied();
+    if (!bb::piece_attacks(us, pt, from, occ).test(to)) return false;
+
+    if (pt == KING) {
+        const Bitboard occ_no_king = occ ^ bb::square_bb(from);
+        return pos.attackers_to(them, to, occ_no_king).none();
+    }
+
+    const Bitboard pinned = pos.pinned(us);
+    if (in_check) {
+        if (checkers.more_than_one()) return false;
+        if (pinned.test(from)) return false;
+        if (our_ksq == SQ_NONE) return false;
+        const Square csq = checkers.lsb();
+        if (to != csq && !bb::between_bb(our_ksq, csq).test(to)) return false;
+    } else {
+        if (pinned.test(from) && our_ksq != SQ_NONE && !bb::line_bb(our_ksq, from).test(to)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 uint64_t perft(Position& pos, int depth) {
