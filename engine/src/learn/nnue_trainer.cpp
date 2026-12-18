@@ -302,8 +302,8 @@ float forward_backward_sample(const Dataset& ds,
         out += hd.w4[k] * h3[k];
     }
 
-    // Phase-adaptive WDL blend: trust search eval in opening, blend more real game outcome in deep endgame
-    const float eff_lambda = std::min(0.35f, result_lambda + 0.025f * static_cast<float>(s.phase_bucket));
+    // Phase-adaptive WDL blend: trust search eval in opening (b=0), blend more real game outcome in endgame (b=3)
+    const float eff_lambda = std::min(0.30f, result_lambda + 0.05f * static_cast<float>(s.phase_bucket));
     const float pred_cp = s.mat_cp + out * SCALE;
     const float pred_prob = sigmoid(pred_cp / SIGMOID_K);
     const float score_prob = sigmoid(s.score_cp / SIGMOID_K);
@@ -507,7 +507,7 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
 
     std::cout << "[TrainNNUE-v5] Loaded " << total_n << " samples (train=" << train_n
               << ", val=" << stats.val_samples
-              << ") | SHOGINN5 81x1939 -> 512x2 -> 8x(32 -> 32 -> 1) (3-Level Factorized Sparse-AdamW) | threads="
+              << ") | SHOGINN5 81x1939 -> 256x2 -> 4x(32 -> 32 -> 1) (3-Level Factorized Sparse-AdamW) | threads="
               << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs
               << " | open_w=" << cfg.opening_weight << " (ply<=" << cfg.opening_ply_max << ")\n"
               << std::flush;
@@ -573,8 +573,8 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                             float sw = 1.0f;
                             if (sm.ply <= static_cast<uint16_t>(cfg.opening_ply_max)) {
                                 sw = cfg.opening_weight;
-                            } else if (sm.phase_bucket >= 4) {
-                                sw = 1.35f; // Sharpen endgame output heads
+                            } else if (sm.phase_bucket >= 2) {
+                                sw = 1.30f; // Sharpen middlegame combat & endgame output heads
                             }
                             lsum += forward_backward_sample(
                                 ds, sidx, w, cfg.result_lambda,
@@ -890,7 +890,7 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     if (!net.save(cfg.output_path)) {
         std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
     } else {
-        std::cout << "[TrainNNUE-v5] Saved fused int8/int16 SHOGINN5 (512x2, 8-head) weights to " << cfg.output_path << '\n';
+        std::cout << "[TrainNNUE-v5] Saved fused int8/int16 SHOGINN5 (256x2, 4-head) weights to " << cfg.output_path << '\n';
     }
 
     stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

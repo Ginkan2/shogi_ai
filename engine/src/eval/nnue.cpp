@@ -222,7 +222,12 @@ int NnueNetwork::v5_phase_bucket(const Position& pos) {
                                 | pos.pieces(c, HORSE) | pos.pieces(c, DRAGON);
         progress += promoted.popcount();
     }
-    return std::clamp(progress / 3, 0, V5_OUT_BUCKETS - 1);
+    // 4 well-populated quantile-balanced Shogi phases:
+    //   0: Opening (0..2), 1: Early Midgame (3..5), 2: Midgame Combat (6..9), 3: Endgame (10+)
+    if (progress <= 2) return 0;
+    if (progress <= 5) return 1;
+    if (progress <= 9) return 2;
+    return 3;
 }
 
 int NnueNetwork::v5_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq) {

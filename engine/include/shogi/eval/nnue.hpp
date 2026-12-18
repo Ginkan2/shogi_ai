@@ -33,17 +33,17 @@ struct NnueNetwork {
     static constexpr int V4_INPUT_DIM = V4_BUCKETS * V4_BASE_DIM; // 130815
     static constexpr int V4_H1 = 256;
 
-    // --- SHOGINN5 (HalfKP v5 + separated Gold/Tokin/Promoted + 8 phase output heads) ---
+    // --- SHOGINN5 (HalfKP v5 + separated Gold/Tokin/Promoted + 4 balanced phase output heads) ---
     // 11 non-king board piece types (P,L,N,S,G,+P,+L/+N/+S,B,R,H,D) * 2 colors + 1 enemy King
     static constexpr int V5_BOARD_FEATS = (2 * 11 + 1) * SQ_NB; // 1863
     static constexpr int V5_BASE_DIM = V5_BOARD_FEATS + 2 * HAND_FEATS_PER_SIDE; // 1939
     static constexpr int V5_BUCKETS = SQ_NB; // 81 exact oriented king squares
     static constexpr int V5_INPUT_DIM = V5_BUCKETS * V5_BASE_DIM; // 157059
-    static constexpr int V5_H1 = 512;
-    static constexpr int V5_OUT_BUCKETS = 8;
+    static constexpr int V5_H1 = 256;
+    static constexpr int V5_OUT_BUCKETS = 4;
 
     // Shared upper-layer widths and max capacities
-    static constexpr int H1_MAX = V5_H1; // 512
+    static constexpr int H1_MAX = V5_H1; // 256
     static constexpr int H2 = 32;
     static constexpr int H3 = 32;
 
