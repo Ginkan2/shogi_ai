@@ -341,7 +341,7 @@ Score AlphaBetaSearcher::qsearch(WorkerState& w, Position& pos, IEvaluator& eval
 
     const bool is_pv = (beta - alpha > 1);
     const bool in_check = pos.in_check();
-    const bool use_q_tt = (config_.use_search_v3 && config_.use_tt && (qply == 0 || in_check));
+    const bool use_q_tt = (config_.use_search_v3 && config_.use_tt);
     const Score orig_alpha = alpha;
     const Key pos_key = use_q_tt ? pos.key() : 0;
     Move tt_move = Move::none();
@@ -368,6 +368,18 @@ Score AlphaBetaSearcher::qsearch(WorkerState& w, Position& pos, IEvaluator& eval
 
     ++w.nodes;
     ++w.unflushed_nodes;
+
+    // Instant 1-ply mate check at qsearch entry (catches horizon drop-mates allowed at depth=1!)
+    if (config_.use_search_v3 && config_.use_mate1ply && !in_check && qply == 0) {
+        const Move mate1 = find_mate_in_1(pos);
+        if (!mate1.is_none()) {
+            const Score ms = SCORE_MATE - ply - 1;
+            if (use_q_tt) {
+                tt_.store(pos_key, mate1, score_to_tt(ms, ply), 0, BOUND_EXACT);
+            }
+            return ms;
+        }
+    }
 
     Score best_score = -SCORE_INFINITE;
     Score stand_pat = -SCORE_INFINITE;
@@ -705,11 +717,13 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
 
         if (can_prune && config_.use_futility && moves_searched > 0 && is_quiet && !gives_check
             && depth <= 3 && best_score > -SCORE_MATE_IN_MAX_PLY) {
+            const bool is_major_drop = m.is_drop()
+                                       && (m.drop_piece_type() == ROOK || m.drop_piece_type() == BISHOP);
             const int lmp_limit = (config_.use_search_v3 && !improving)
                                       ? (4 + depth * depth * 2)
                                       : (6 + depth * depth * 3);
             const Score fut_margin = 140 * depth;
-            if (quiet_searched >= lmp_limit || static_eval + fut_margin <= alpha) {
+            if ((!is_major_drop && quiet_searched >= lmp_limit) || static_eval + fut_margin <= alpha) {
                 pos.undo_move(m);
                 return false;
             }
@@ -729,7 +743,7 @@ Score AlphaBetaSearcher::negamax(WorkerState& w, Position& pos, IEvaluator& eval
 
         int check_ext = 0;
         if (config_.use_search_v3 && gives_check && !in_singular && !is_bad_capture
-            && !m.is_drop() && (is_pv || depth <= 4) && ply < 2 * w.root_depth && ply < MAX_PLY - 4) {
+            && (!m.is_drop() || depth <= 5) && ply < 2 * w.root_depth && ply < MAX_PLY - 4) {
             check_ext = 1;
         }
         const int move_ext = std::min(1, evasion_ext + check_ext + ((m == tt_move) ? tt_singular_ext : 0));
