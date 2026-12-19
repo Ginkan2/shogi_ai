@@ -259,3 +259,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
 - [x] **Phase 2:** USI プロトコル・探索/評価 IF 分離・基本 AlphaBeta/Random・自動対局 & CUI 対局
 - [x] **Phase 3:** 置換表・静止探索・PVS・Null Move・LMR・O(1) 差分 PST・SPRT・ベンチマーク・KIF/CSA 出力
 - [x] **Phase 4:** 自己対局データ生成・AVX2 差分 NNUE 評価関数・C++/PyTorch トレーナー・MCTS (PUCT) 探索器
+
+## ライセンス
+
+[MIT License](LICENSE)
