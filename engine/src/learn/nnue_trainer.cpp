@@ -29,12 +29,27 @@ constexpr int NUM_REGIONS = 9;                       // 3x3 king grid
 constexpr int REGION_DIM = NUM_REGIONS * BASE_DIM;   // 17451
 constexpr int NUM_BUCKETS = NnueNetwork::V5_BUCKETS; // 81 exact king squares
 constexpr int HKP_DIM = NnueNetwork::V5_INPUT_DIM;   // 157059
-constexpr int H1 = NnueNetwork::V5_H1;               // 512
+constexpr int H1 = NnueNetwork::V5_H1;               // 256 (CReLU)
 constexpr int H2 = NnueNetwork::H2;                  // 32
 constexpr int H3 = NnueNetwork::H3;                  // 32
-constexpr int OUT_BUCKETS = NnueNetwork::V5_OUT_BUCKETS; // 8 phase-specialized output heads
+constexpr int OUT_BUCKETS = NnueNetwork::V5_OUT_BUCKETS; // 4 phase-specialized output heads
 constexpr float SCALE = NnueNetwork::OUTPUT_SCALE;
 constexpr float SIGMOID_K = 600.0f;
+
+inline uint8_t mirror_sq(uint8_t sq) {
+    const uint8_t f = sq / 9U;
+    const uint8_t r = sq % 9U;
+    return static_cast<uint8_t>((8U - f) * 9U + r);
+}
+
+inline uint16_t mirror_feat(uint16_t f) {
+    if (f >= static_cast<uint16_t>(NnueNetwork::V6_BOARD_FEATS)) {
+        return f; // Hand features are file-invariant
+    }
+    const uint16_t plane = f / 81U;
+    const uint8_t sq = static_cast<uint8_t>(f % 81U);
+    return static_cast<uint16_t>(plane * 81U + mirror_sq(sq));
+}
 
 inline float sigmoid(float x) {
     if (x >= 0.0f) {
@@ -260,6 +275,7 @@ float forward_backward_sample(const Dataset& ds,
                               const ModelWeights& w,
                               const std::array<HeadTensors, OUT_BUCKETS>& eff_heads,
                               float result_lambda,
+                              bool mirror,
                               SmallTensors* sm_grad,
                               float* out_daus,
                               float* out_dath,
@@ -269,31 +285,34 @@ float forward_backward_sample(const Dataset& ds,
     const uint16_t* us_feats = ds.feat_pool.data() + s.us_off;
     const uint16_t* them_feats = ds.feat_pool.data() + s.them_off;
 
-    const int reg_us = NnueNetwork::hkp_region_bucket(s.ksq_us);
-    const int reg_th = NnueNetwork::hkp_region_bucket(s.ksq_them);
+    const uint8_t ksq_u = mirror ? mirror_sq(s.ksq_us) : s.ksq_us;
+    const uint8_t ksq_t = mirror ? mirror_sq(s.ksq_them) : s.ksq_them;
+    const int reg_us = NnueNetwork::hkp_region_bucket(ksq_u);
+    const int reg_th = NnueNetwork::hkp_region_bucket(ksq_t);
     const size_t reg_off_us = static_cast<size_t>(reg_us) * BASE_DIM;
     const size_t reg_off_th = static_cast<size_t>(reg_th) * BASE_DIM;
-    const size_t hkp_off_us = static_cast<size_t>(s.ksq_us) * BASE_DIM;
-    const size_t hkp_off_th = static_cast<size_t>(s.ksq_them) * BASE_DIM;
+    const size_t hkp_off_us = static_cast<size_t>(ksq_u) * BASE_DIM;
+    const size_t hkp_off_th = static_cast<size_t>(ksq_t) * BASE_DIM;
 
     alignas(32) std::array<float, H1> a_us = w.sm.b1;
     alignas(32) std::array<float, H1> a_th = w.sm.b1;
 
     for (uint8_t k = 0; k < s.us_len; ++k) {
-        const size_t f = us_feats[k];
+        const size_t f = mirror ? static_cast<size_t>(mirror_feat(us_feats[k])) : static_cast<size_t>(us_feats[k]);
         vec_add3_256(a_us.data(),
                      w.sm.w_global.data() + f * H1,
                      w.w_region.data() + (reg_off_us + f) * H1,
                      w.w_hkp.data() + (hkp_off_us + f) * H1);
     }
     for (uint8_t k = 0; k < s.them_len; ++k) {
-        const size_t f = them_feats[k];
+        const size_t f = mirror ? static_cast<size_t>(mirror_feat(them_feats[k])) : static_cast<size_t>(them_feats[k]);
         vec_add3_256(a_th.data(),
                      w.sm.w_global.data() + f * H1,
                      w.w_region.data() + (reg_off_th + f) * H1,
                      w.w_hkp.data() + (hkp_off_th + f) * H1);
     }
 
+    // CReLU: clamp(x, 0, 1) on dual-perspective Feature Transformer
     alignas(32) std::array<float, 2 * H1> h1;
     for (int i = 0; i < H1; ++i) {
         h1[i] = std::clamp(a_us[i], 0.0f, 1.0f);
@@ -302,7 +321,7 @@ float forward_backward_sample(const Dataset& ds,
 
     const HeadTensors& hd = eff_heads[s.phase_bucket];
 
-    // L1: 1024 -> 32 (phase-specialized head)
+    // L1: 768 -> 32 (phase-specialized head)
     std::array<float, H2> z2;
     std::array<float, H2> h2;
     for (int j = 0; j < H2; ++j) {
@@ -356,7 +375,7 @@ float forward_backward_sample(const Dataset& ds,
             }
         }
 
-        // Backprop L1 (32 -> 1024)
+        // Backprop L1 (32 -> 768)
         alignas(32) std::array<float, 2 * H1> d_h1{};
         for (int j = 0; j < H2; ++j) {
             if (z2[j] > 0.0f && z2[j] < 1.0f) {
@@ -366,7 +385,7 @@ float forward_backward_sample(const Dataset& ds,
             }
         }
 
-        // Backprop FT activations -> store d_aus / d_ath for Phase 2 sparse scatter
+        // Backprop CReLU FT activations
         for (int i = 0; i < H1; ++i) {
             const float gu = (a_us[i] > 0.0f && a_us[i] < 1.0f) ? d_h1[i] : 0.0f;
             const float gt = (a_th[i] > 0.0f && a_th[i] < 1.0f) ? d_h1[H1 + i] : 0.0f;
@@ -375,12 +394,14 @@ float forward_backward_sample(const Dataset& ds,
             sm_grad->b1[i] += gu + gt;
         }
 
-        // Accumulate dense global embedding gradients immediately (1.65 MB fits in L2/L3 cache)
+        // Accumulate dense global embedding gradients immediately
         for (uint8_t k = 0; k < s.us_len; ++k) {
-            vec_add_256(sm_grad->w_global.data() + static_cast<size_t>(us_feats[k]) * H1, out_daus);
+            const size_t f = mirror ? static_cast<size_t>(mirror_feat(us_feats[k])) : static_cast<size_t>(us_feats[k]);
+            vec_add_256(sm_grad->w_global.data() + f * H1, out_daus);
         }
         for (uint8_t k = 0; k < s.them_len; ++k) {
-            vec_add_256(sm_grad->w_global.data() + static_cast<size_t>(them_feats[k]) * H1, out_dath);
+            const size_t f = mirror ? static_cast<size_t>(mirror_feat(them_feats[k])) : static_cast<size_t>(them_feats[k]);
+            vec_add_256(sm_grad->w_global.data() + f * H1, out_dath);
         }
     }
 
@@ -459,7 +480,13 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     stats.train_samples = train_n;
     stats.val_samples = total_n - train_n;
 
+    // Shuffle indices once before splitting train/val so validation reflects all generations uniformly
     std::mt19937_64 rng(cfg.seed);
+    std::vector<size_t> all_idx(total_n);
+    std::iota(all_idx.begin(), all_idx.end(), 0);
+    std::shuffle(all_idx.begin(), all_idx.end(), rng);
+    std::vector<size_t> order(all_idx.begin(), all_idx.begin() + static_cast<ptrdiff_t>(train_n));
+    std::vector<size_t> val_order(all_idx.begin() + static_cast<ptrdiff_t>(train_n), all_idx.end());
 
     ModelWeights w;
     ModelWeights adam_m;
@@ -500,9 +527,10 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     // Per-thread small dense gradients (~1.7 MB each)
     std::vector<SmallTensors> thread_sm_grads(static_cast<size_t>(num_threads));
 
-    // Per-batch FT activation gradients for Phase 2 disjoint sparse scatter
+    // Per-batch FT activation gradients & mirror flags for Phase 2 disjoint sparse scatter
     std::vector<float> batch_daus(batch_cap * H1, 0.0f);
     std::vector<float> batch_dath(batch_cap * H1, 0.0f);
+    std::vector<uint8_t> batch_mirror(batch_cap, 0);
 
     // Single shared scratch buffers partitioned across threads by disjoint region / king-square ranges
     std::vector<float> g_region(static_cast<size_t>(REGION_DIM) * H1, 0.0f);
@@ -524,12 +552,9 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
         r_ranges[static_cast<size_t>(t)] = (NUM_REGIONS * t) / num_threads;
     }
 
-    std::vector<size_t> order(train_n);
-    std::iota(order.begin(), order.end(), 0);
-
     std::cout << "[TrainNNUE-v5] Loaded " << total_n << " samples (train=" << train_n
               << ", val=" << stats.val_samples
-              << ") | SHOGINN5 81x1939 -> 256x2 -> 4x(32 -> 32 -> 1) (3-Level Factorized Sparse-AdamW) | threads="
+              << ") | SHOGINN5 81x1939 -> 256x2 (CReLU) -> 4x(32 -> 32 -> 1) + Shuffled-Val | threads="
               << num_threads << " | batch=" << batch_cap << " | epochs=" << cfg.epochs
               << " | open_w=" << cfg.opening_weight << " (ply<=" << cfg.opening_ply_max << ")\n"
               << std::flush;
@@ -578,9 +603,10 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
             const size_t b_end = std::min(train_n, b_start + batch_cap);
             const size_t b_len = b_end - b_start;
 
-            // Pre-fuse shared + phase-delta heads once per batch (zero inner-loop overhead)
+            // Pre-fuse shared + phase-delta heads once per batch (no mirror distortion; keep exact Shogi file geometry)
             std::array<HeadTensors, OUT_BUCKETS> eff_heads;
             fuse_heads(w.sm, eff_heads);
+            std::fill(batch_mirror.begin(), batch_mirror.begin() + static_cast<ptrdiff_t>(b_len), 0);
 
             // --- Phase 1: Parallel forward + backward over batch ---
             std::vector<double> t_loss(static_cast<size_t>(num_threads), 0.0);
@@ -603,7 +629,7 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                                 sw = 1.25f; // Gently sharpen middlegame combat & endgame output heads
                             }
                             lsum += forward_backward_sample(
-                                ds, sidx, w, eff_heads, cfg.result_lambda,
+                                ds, sidx, w, eff_heads, cfg.result_lambda, batch_mirror[li] != 0,
                                 &thread_sm_grads[static_cast<size_t>(t)],
                                 batch_daus.data() + li * H1,
                                 batch_dath.data() + li * H1,
@@ -650,17 +676,21 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
 
                         for (size_t li = 0; li < b_len; ++li) {
                             const SampleMeta& s = ds.samples[order[b_start + li]];
+                            const bool mir = (batch_mirror[li] != 0);
+                            const uint8_t ksq_u = mir ? mirror_sq(s.ksq_us) : s.ksq_us;
+                            const uint8_t ksq_t = mir ? mirror_sq(s.ksq_them) : s.ksq_them;
                             const float* gu = batch_daus.data() + li * H1;
                             const float* gt = batch_dath.data() + li * H1;
 
                             // W_region scatter for owned [r0, r1)
                             if (r0 < r1) {
-                                const int reg_u = NnueNetwork::hkp_region_bucket(s.ksq_us);
+                                const int reg_u = NnueNetwork::hkp_region_bucket(ksq_u);
                                 if (reg_u >= r0 && reg_u < r1) {
                                     const uint16_t* uf = ds.feat_pool.data() + s.us_off;
                                     const int base_row = reg_u * BASE_DIM;
                                     for (uint8_t j = 0; j < s.us_len; ++j) {
-                                        const int row = base_row + uf[j];
+                                        const uint16_t fj = mir ? mirror_feat(uf[j]) : uf[j];
+                                        const int row = base_row + fj;
                                         if (!region_mark[row]) {
                                             region_mark[row] = 1;
                                             touched_reg.push_back(row);
@@ -668,12 +698,13 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                                         vec_add_256(g_region.data() + static_cast<size_t>(row) * H1, gu);
                                     }
                                 }
-                                const int reg_t = NnueNetwork::hkp_region_bucket(s.ksq_them);
+                                const int reg_t = NnueNetwork::hkp_region_bucket(ksq_t);
                                 if (reg_t >= r0 && reg_t < r1) {
                                     const uint16_t* tf = ds.feat_pool.data() + s.them_off;
                                     const int base_row = reg_t * BASE_DIM;
                                     for (uint8_t j = 0; j < s.them_len; ++j) {
-                                        const int row = base_row + tf[j];
+                                        const uint16_t fj = mir ? mirror_feat(tf[j]) : tf[j];
+                                        const int row = base_row + fj;
                                         if (!region_mark[row]) {
                                             region_mark[row] = 1;
                                             touched_reg.push_back(row);
@@ -684,11 +715,12 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                             }
 
                             // W_hkp scatter for owned king squares [k0, k1)
-                            if (s.ksq_us >= k0 && s.ksq_us < k1) {
+                            if (ksq_u >= k0 && ksq_u < k1) {
                                 const uint16_t* uf = ds.feat_pool.data() + s.us_off;
-                                const int base_row = static_cast<int>(s.ksq_us) * BASE_DIM;
+                                const int base_row = static_cast<int>(ksq_u) * BASE_DIM;
                                 for (uint8_t j = 0; j < s.us_len; ++j) {
-                                    const int row = base_row + uf[j];
+                                    const uint16_t fj = mir ? mirror_feat(uf[j]) : uf[j];
+                                    const int row = base_row + fj;
                                     if (!hkp_mark[row]) {
                                         hkp_mark[row] = 1;
                                         touched_hkp.push_back(row);
@@ -696,11 +728,12 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
                                     vec_add_256(g_hkp.data() + static_cast<size_t>(row) * H1, gu);
                                 }
                             }
-                            if (s.ksq_them >= k0 && s.ksq_them < k1) {
+                            if (ksq_t >= k0 && ksq_t < k1) {
                                 const uint16_t* tf = ds.feat_pool.data() + s.them_off;
-                                const int base_row = static_cast<int>(s.ksq_them) * BASE_DIM;
+                                const int base_row = static_cast<int>(ksq_t) * BASE_DIM;
                                 for (uint8_t j = 0; j < s.them_len; ++j) {
-                                    const int row = base_row + tf[j];
+                                    const uint16_t fj = mir ? mirror_feat(tf[j]) : tf[j];
+                                    const int row = base_row + fj;
                                     if (!hkp_mark[row]) {
                                         hkp_mark[row] = 1;
                                         touched_hkp.push_back(row);
@@ -866,13 +899,13 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
             std::vector<std::thread> pool;
             pool.reserve(static_cast<size_t>(num_threads));
             for (int t = 0; t < num_threads; ++t) {
-                const size_t v0 = train_n + (stats.val_samples * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
-                const size_t v1 = train_n + (stats.val_samples * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
+                const size_t v0 = (stats.val_samples * static_cast<size_t>(t)) / static_cast<size_t>(num_threads);
+                const size_t v1 = (stats.val_samples * static_cast<size_t>(t + 1)) / static_cast<size_t>(num_threads);
                 pool.emplace_back([&, t, v0, v1]() {
                     double ls = 0.0, ms = 0.0;
                     for (size_t i = v0; i < v1; ++i) {
                         float mae = 0.0f;
-                        ls += forward_backward_sample(ds, i, w, val_eff_heads, cfg.result_lambda, nullptr, nullptr, nullptr, &mae);
+                        ls += forward_backward_sample(ds, val_order[i], w, val_eff_heads, cfg.result_lambda, false, nullptr, nullptr, nullptr, &mae);
                         ms += mae;
                     }
                     vl[static_cast<size_t>(t)] = ls;
@@ -974,7 +1007,7 @@ TrainStats run_nnue_training(const TrainConfig& cfg) {
     if (!net.save(cfg.output_path)) {
         std::cerr << "Error: failed to save NNUE weights to " << cfg.output_path << '\n';
     } else {
-        std::cout << "[TrainNNUE-v5] Saved fused int8/int16 SHOGINN5 (256x2, 4-head) weights to " << cfg.output_path << '\n';
+        std::cout << "[TrainNNUE-v5] Saved fused int8/int16 SHOGINN5 (256x2 CReLU, 4-head) weights to " << cfg.output_path << '\n';
     }
 
     stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

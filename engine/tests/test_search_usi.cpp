@@ -315,8 +315,8 @@ TEST(SearcherTest, TranspositionTableReducesNodesAtFixedDepth) {
 }
 
 TEST(NnueTest, SaveLoadAndIncrementalAccumulatorMatchesFullRefresh) {
-    // Verify SHOGINN5 (512x2, 8 phase heads, separated +P/G), SHOGINN4, and legacy SHOGINN3
-    for (uint32_t ver : {5U, 4U, 3U}) {
+    // Verify SHOGINN6 (384x2 SCReLU), SHOGINN5 (256x2 CReLU), SHOGINN4, and legacy SHOGINN3
+    for (uint32_t ver : {6U, 5U, 4U, 3U}) {
         NnueNetwork net(ver);
         std::mt19937 rng(777 + ver);
         std::uniform_int_distribution<int> ft_dist(-35, 35);

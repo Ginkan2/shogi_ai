@@ -106,7 +106,12 @@ class UsiEngineClient:
                 break
 
         for name, val in self.options.items():
-            self._send(f"setoption name {name} value {val}")
+            send_val = val
+            if name in ("EvalFile", "BookFile") and val and val not in ("<empty>", "no_book"):
+                p = Path(val)
+                if not p.is_absolute() and p.exists():
+                    send_val = str(p.resolve())
+            self._send(f"setoption name {name} value {send_val}")
 
         self.isready()
 

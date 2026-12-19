@@ -18,6 +18,7 @@ namespace {
 constexpr char NNUE_MAGIC_V3[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '3'};
 constexpr char NNUE_MAGIC_V4[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '4'};
 constexpr char NNUE_MAGIC_V5[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '5'};
+constexpr char NNUE_MAGIC_V6[8] = {'S', 'H', 'O', 'G', 'I', 'N', 'N', '6'};
 
 constexpr int HAND_OFFSET[PIECE_HAND_NB] = {0, 0, 18, 22, 26, 30, 32, 34};
 constexpr int HAND_MAX[PIECE_HAND_NB]    = {0, 18, 4, 4, 4, 2, 2, 4};
@@ -174,6 +175,37 @@ inline void copy_sub2_add2(int16_t* dst, const int16_t* src,
 #endif
 }
 
+inline int v5_phase_bucket_from_progress(int progress) {
+    // 4 well-populated quantile-balanced Shogi phases:
+    //   0: Opening (0..2), 1: Early Midgame (3..5), 2: Midgame Combat (6..9), 3: Endgame (10+)
+    if (progress <= 2) return 0;
+    if (progress <= 5) return 1;
+    if (progress <= 9) return 2;
+    return 3;
+}
+
+int compute_phase_progress(const Position& pos) {
+    int progress = 0;
+    for (int c_i = 0; c_i < COLOR_NB; ++c_i) {
+        const Color c = static_cast<Color>(c_i);
+        const Hand h = pos.hand(c);
+        for (int pt_i = PAWN; pt_i < PIECE_HAND_NB; ++pt_i) {
+            progress += static_cast<int>(h.count(static_cast<PieceType>(pt_i)));
+        }
+        const Bitboard promoted = pos.pieces(c, PRO_PAWN) | pos.pieces(c, PRO_LANCE)
+                                | pos.pieces(c, PRO_KNIGHT) | pos.pieces(c, PRO_SILVER)
+                                | pos.pieces(c, HORSE) | pos.pieces(c, DRAGON);
+        progress += promoted.popcount();
+    }
+    return progress;
+}
+
+Score compute_material_black(const Position& pos) {
+    static const MaterialEvaluator base_material;
+    const Score stm_mat = base_material.evaluate(pos);
+    return (pos.side_to_move() == BLACK) ? stm_mat : -stm_mat;
+}
+
 } // namespace
 
 NnueNetwork::NnueNetwork(uint32_t ver) {
@@ -181,7 +213,7 @@ NnueNetwork::NnueNetwork(uint32_t ver) {
 }
 
 void NnueNetwork::init_zero(uint32_t ver) {
-    version = (ver == 3) ? 3 : ((ver == 4) ? 4 : 5);
+    version = (ver == 3) ? 3 : ((ver == 4) ? 4 : ((ver == 5) ? 5 : 6));
     if (version == 3) {
         h1 = V3_H1;
         num_buckets = V3_BUCKETS;
@@ -192,11 +224,16 @@ void NnueNetwork::init_zero(uint32_t ver) {
         num_buckets = V4_BUCKETS;
         base_dim = V4_BASE_DIM;
         num_out_buckets = 1;
-    } else {
+    } else if (version == 5) {
         h1 = V5_H1;
         num_buckets = V5_BUCKETS;
         base_dim = V5_BASE_DIM;
         num_out_buckets = V5_OUT_BUCKETS;
+    } else {
+        h1 = V6_H1;
+        num_buckets = V6_BUCKETS;
+        base_dim = V6_BASE_DIM;
+        num_out_buckets = V6_OUT_BUCKETS;
     }
 
     ft_weights.assign(static_cast<size_t>(num_buckets) * base_dim * h1, 0);
@@ -210,24 +247,7 @@ void NnueNetwork::init_zero(uint32_t ver) {
 // ============================================================================
 
 int NnueNetwork::v5_phase_bucket(const Position& pos) {
-    int progress = 0;
-    for (int c_i = 0; c_i < COLOR_NB; ++c_i) {
-        const Color c = static_cast<Color>(c_i);
-        const Hand h = pos.hand(c);
-        for (int pt_i = PAWN; pt_i < PIECE_HAND_NB; ++pt_i) {
-            progress += static_cast<int>(h.count(static_cast<PieceType>(pt_i)));
-        }
-        const Bitboard promoted = pos.pieces(c, PRO_PAWN) | pos.pieces(c, PRO_LANCE)
-                                | pos.pieces(c, PRO_KNIGHT) | pos.pieces(c, PRO_SILVER)
-                                | pos.pieces(c, HORSE) | pos.pieces(c, DRAGON);
-        progress += promoted.popcount();
-    }
-    // 4 well-populated quantile-balanced Shogi phases:
-    //   0: Opening (0..2), 1: Early Midgame (3..5), 2: Midgame Combat (6..9), 3: Endgame (10+)
-    if (progress <= 2) return 0;
-    if (progress <= 5) return 1;
-    if (progress <= 9) return 2;
-    return 3;
+    return v5_phase_bucket_from_progress(compute_phase_progress(pos));
 }
 
 int NnueNetwork::v5_board_feature(Color perspective, Color piece_color, PieceType pt, Square sq) {
@@ -474,17 +494,17 @@ bool NnueNetwork::save(const std::string& path) const {
         return ofs.good();
     }
 
-    // SHOGINN5 (HalfKP 512x2 + separated Gold/Tokin + 8 phase output heads)
-    if (heads.size() != V5_OUT_BUCKETS) return false;
-    const uint32_t ver = 5;
+    // SHOGINN5 (256x2 CReLU) / SHOGINN6 (384x2 SCReLU) + 4 phase output heads
+    const uint32_t ver = (version == 5) ? 5 : 6;
+    const uint32_t out_b = (ver == 5) ? V5_OUT_BUCKETS : V6_OUT_BUCKETS;
+    const uint32_t w_h1 = (ver == 5) ? V5_H1 : V6_H1;
+    if (heads.size() != out_b) return false;
     const uint32_t buckets = V5_BUCKETS;
     const uint32_t bdim = V5_BASE_DIM;
-    const uint32_t w_h1 = V5_H1;
     const uint32_t w_h2 = H2;
     const uint32_t w_h3 = H3;
-    const uint32_t out_b = V5_OUT_BUCKETS;
 
-    ofs.write(NNUE_MAGIC_V5, sizeof(NNUE_MAGIC_V5));
+    ofs.write((ver == 5) ? NNUE_MAGIC_V5 : NNUE_MAGIC_V6, 8);
     ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
     ofs.write(reinterpret_cast<const char*>(&buckets), sizeof(buckets));
     ofs.write(reinterpret_cast<const char*>(&bdim), sizeof(bdim));
@@ -496,12 +516,12 @@ bool NnueNetwork::save(const std::string& path) const {
     ofs.write(reinterpret_cast<const char*>(ft_weights.data()),
               static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
     ofs.write(reinterpret_cast<const char*>(ft_bias.data()),
-              static_cast<std::streamsize>(V5_H1 * sizeof(int16_t)));
-    for (int b = 0; b < V5_OUT_BUCKETS; ++b) {
+              static_cast<std::streamsize>(w_h1 * sizeof(int16_t)));
+    for (uint32_t b = 0; b < out_b; ++b) {
         const OutputHead& hd = heads[static_cast<size_t>(b)];
         for (int i = 0; i < H2; ++i) {
             ofs.write(reinterpret_cast<const char*>(hd.l1_weights[i].data()),
-                      static_cast<std::streamsize>(2 * V5_H1 * sizeof(int8_t)));
+                      static_cast<std::streamsize>(2 * w_h1 * sizeof(int8_t)));
         }
         ofs.write(reinterpret_cast<const char*>(hd.l1_bias.data()),
                   static_cast<std::streamsize>(H2 * sizeof(int32_t)));
@@ -607,7 +627,11 @@ bool NnueNetwork::load(const std::string& path) {
         return true;
     }
 
-    if (std::memcmp(magic, NNUE_MAGIC_V5, sizeof(magic)) == 0) {
+    if (std::memcmp(magic, NNUE_MAGIC_V5, sizeof(magic)) == 0
+        || std::memcmp(magic, NNUE_MAGIC_V6, sizeof(magic)) == 0) {
+        const uint32_t expect_ver = (std::memcmp(magic, NNUE_MAGIC_V6, sizeof(magic)) == 0) ? 6U : 5U;
+        const uint32_t expect_h1 = (expect_ver == 6U) ? V6_H1 : V5_H1;
+        const uint32_t expect_ob = (expect_ver == 6U) ? V6_OUT_BUCKETS : V5_OUT_BUCKETS;
         uint32_t ver = 0, buckets = 0, bdim = 0, r_h1 = 0, r_h2 = 0, r_h3 = 0, out_b = 0;
         ifs.read(reinterpret_cast<char*>(&ver), sizeof(ver));
         ifs.read(reinterpret_cast<char*>(&buckets), sizeof(buckets));
@@ -617,21 +641,21 @@ bool NnueNetwork::load(const std::string& path) {
         ifs.read(reinterpret_cast<char*>(&r_h3), sizeof(r_h3));
         ifs.read(reinterpret_cast<char*>(&out_b), sizeof(out_b));
 
-        if (!ifs || ver != 5 || buckets != V5_BUCKETS || bdim != V5_BASE_DIM
-            || r_h1 != V5_H1 || r_h2 != H2 || r_h3 != H3 || out_b != V5_OUT_BUCKETS) {
+        if (!ifs || ver != expect_ver || buckets != V5_BUCKETS || bdim != V5_BASE_DIM
+            || r_h1 != expect_h1 || r_h2 != H2 || r_h3 != H3 || out_b != expect_ob) {
             return false;
         }
 
-        init_zero(5);
+        init_zero(expect_ver);
         ifs.read(reinterpret_cast<char*>(ft_weights.data()),
                  static_cast<std::streamsize>(ft_weights.size() * sizeof(int16_t)));
         ifs.read(reinterpret_cast<char*>(ft_bias.data()),
-                 static_cast<std::streamsize>(V5_H1 * sizeof(int16_t)));
-        for (int b = 0; b < V5_OUT_BUCKETS; ++b) {
+                 static_cast<std::streamsize>(expect_h1 * sizeof(int16_t)));
+        for (uint32_t b = 0; b < expect_ob; ++b) {
             OutputHead& hd = heads[static_cast<size_t>(b)];
             for (int i = 0; i < H2; ++i) {
                 ifs.read(reinterpret_cast<char*>(hd.l1_weights[i].data()),
-                         static_cast<std::streamsize>(2 * V5_H1 * sizeof(int8_t)));
+                         static_cast<std::streamsize>(2 * expect_h1 * sizeof(int8_t)));
             }
             ifs.read(reinterpret_cast<char*>(hd.l1_bias.data()),
                      static_cast<std::streamsize>(H2 * sizeof(int32_t)));
@@ -647,7 +671,7 @@ bool NnueNetwork::load(const std::string& path) {
         }
 
         if (!ifs) {
-            init_zero(5);
+            init_zero(6);
             return false;
         }
         loaded = true;
@@ -700,9 +724,9 @@ void NnueEvaluator::add_feature(int16_t* acc, int feat_idx) const {
 void NnueEvaluator::refresh_perspective(const Position& pos, Color persp, Accumulator& acc) const {
     int feats[64];
     int n = 0;
-    std::memcpy(acc.v[persp].data(), net_->ft_bias.data(), static_cast<size_t>(net_->h1) * sizeof(int16_t));
+    const int width = net_->h1;
 
-    if (net_->version == 5) {
+    if (net_->version >= 5) {
         acc.bucket[persp] = NnueNetwork::hkp_king_bucket(persp, pos.king_square(persp));
         n = NnueNetwork::extract_v5_features(pos, persp, feats);
     } else if (net_->version == 4) {
@@ -714,9 +738,45 @@ void NnueEvaluator::refresh_perspective(const Position& pos, Color persp, Accumu
     }
 
     int16_t* dst = acc.v[persp].data();
+#ifdef __AVX2__
+    // Register-tiled refresh: keeps 128 int16 lanes resident in 8 YMM registers across all features
+    const int16_t* bias = net_->ft_bias.data();
+    const int16_t* ft = net_->ft_weights.data();
+    for (int off = 0; off < width; off += 128) {
+        __m256i r0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 0));
+        __m256i r1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 16));
+        __m256i r2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 32));
+        __m256i r3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 48));
+        __m256i r4 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 64));
+        __m256i r5 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 80));
+        __m256i r6 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 96));
+        __m256i r7 = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias + off + 112));
+        for (int i = 0; i < n; ++i) {
+            const int16_t* w = ft + static_cast<size_t>(feats[i]) * width + off;
+            r0 = _mm256_add_epi16(r0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 0)));
+            r1 = _mm256_add_epi16(r1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 16)));
+            r2 = _mm256_add_epi16(r2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 32)));
+            r3 = _mm256_add_epi16(r3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 48)));
+            r4 = _mm256_add_epi16(r4, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 64)));
+            r5 = _mm256_add_epi16(r5, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 80)));
+            r6 = _mm256_add_epi16(r6, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 96)));
+            r7 = _mm256_add_epi16(r7, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 112)));
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 0), r0);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 16), r1);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 32), r2);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 48), r3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 64), r4);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 80), r5);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 96), r6);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + off + 112), r7);
+    }
+#else
+    std::memcpy(dst, net_->ft_bias.data(), static_cast<size_t>(width) * sizeof(int16_t));
     for (int i = 0; i < n; ++i) {
         add_feature(dst, feats[i]);
     }
+#endif
     acc.computed[persp] = true;
 }
 
@@ -724,6 +784,8 @@ void NnueEvaluator::refresh_accumulator(const Position& pos, Accumulator& acc) c
     refresh_perspective(pos, BLACK, acc);
     refresh_perspective(pos, WHITE, acc);
     acc.piece_key = piece_only_key(pos);
+    acc.material_black = compute_material_black(pos);
+    acc.phase_progress = static_cast<int16_t>(compute_phase_progress(pos));
 }
 
 void NnueEvaluator::on_set_position(const Position& pos) {
@@ -743,11 +805,15 @@ void NnueEvaluator::on_do_move(const Position& pos, Move m) {
     }
 
     // Lazy accumulator push: zero AVX work until evaluate() is actually called on this node!
+    const Accumulator& prev = stack_[top_];
     Accumulator& cur = stack_[top_ + 1];
     const Color us = ~pos.side_to_move();
     const bool is_hkp = (net_->version >= 4);
+    const Score sign = (us == BLACK) ? 1 : -1;
 
     cur.piece_key = piece_only_key(pos);
+    cur.material_black = prev.material_black;
+    cur.phase_progress = prev.phase_progress;
     cur.computed[BLACK] = false;
     cur.computed[WHITE] = false;
     cur.dirty_move = m;
@@ -760,14 +826,28 @@ void NnueEvaluator::on_do_move(const Position& pos, Move m) {
                             : NnueNetwork::v3_king_bucket(WHITE, pos.king_square(WHITE));
 
     if (m.is_drop()) {
-        cur.dirty_drop_prev_cnt = static_cast<uint8_t>(pos.hand(us).count(m.drop_piece_type()) + 1);
+        const PieceType pt = m.drop_piece_type();
+        cur.dirty_drop_prev_cnt = static_cast<uint8_t>(pos.hand(us).count(pt) + 1);
         cur.dirty_cap_new_cnt = 0;
+        cur.material_black += sign * (MaterialEvaluator::piece_value(pt) - MaterialEvaluator::hand_piece_value(pt));
+        cur.phase_progress = static_cast<int16_t>(cur.phase_progress - 1);
     } else {
         cur.dirty_drop_prev_cnt = 0;
+        if (m.is_promote()) {
+            const PieceType moved_pt = type_of(m.moved_piece());
+            const PieceType placed_pt = promote_piece_type(moved_pt);
+            cur.material_black += sign * (MaterialEvaluator::piece_value(placed_pt) - MaterialEvaluator::piece_value(moved_pt));
+            cur.phase_progress = static_cast<int16_t>(cur.phase_progress + 1);
+        }
         const Piece cap = m.captured_piece();
         if (cap != NO_PIECE) {
-            const PieceType raw_cap = unpromote_piece_type(type_of(cap));
+            const PieceType cap_pt = type_of(cap);
+            const PieceType raw_cap = unpromote_piece_type(cap_pt);
             cur.dirty_cap_new_cnt = static_cast<uint8_t>(pos.hand(us).count(raw_cap));
+            cur.material_black += sign * (MaterialEvaluator::piece_value(cap_pt) + MaterialEvaluator::hand_piece_value(raw_cap));
+            if (!is_promoted(cap_pt)) {
+                cur.phase_progress = static_cast<int16_t>(cur.phase_progress + 1);
+            }
         } else {
             cur.dirty_cap_new_cnt = 0;
         }
@@ -791,7 +871,7 @@ void NnueEvaluator::apply_dirty_move(const Accumulator& prev, Accumulator& cur, 
         return ft + static_cast<size_t>(feat_idx) * width;
     };
     auto board_feat = [&](Color c, PieceType pt, Square sq) -> int {
-        if (ver == 5) {
+        if (ver >= 5) {
             const int bf = NnueNetwork::v5_board_feature(persp, c, pt, sq);
             return (bf >= 0) ? NnueNetwork::v5_feature(b, bf) : -1;
         }
@@ -802,7 +882,7 @@ void NnueEvaluator::apply_dirty_move(const Accumulator& prev, Accumulator& cur, 
         return NnueNetwork::v3_feature(b, NnueNetwork::v3_board_feature(persp, c, pt, sq));
     };
     auto hand_feat = [&](Color c, PieceType pt, int cnt) -> int {
-        if (ver == 5) {
+        if (ver >= 5) {
             return NnueNetwork::v5_feature(b, NnueNetwork::v5_hand_feature(persp, c, pt, cnt));
         }
         if (ver == 4) {
@@ -892,6 +972,7 @@ void NnueEvaluator::on_undo_move(const Position& /*pos*/, Move /*m*/) {
 
 Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm, int phase_bucket) const {
     const int width = net_->h1;
+    const bool use_screlu = (net_->version == 6);
     alignas(32) uint8_t h1_u8[2 * NnueNetwork::H1_MAX];
 
     const int16_t* us_acc = acc.v[stm].data();
@@ -902,32 +983,81 @@ Score NnueEvaluator::forward_from_accumulator(const Accumulator& acc, Color stm,
     const __m256i max_qa = _mm256_set1_epi16(NnueNetwork::QA);
 
     auto pack_half = [&](const int16_t* src, uint8_t* dst) {
-        for (int i = 0; i < width; i += 32) {
-            __m256i v0 = _mm256_min_epi16(_mm256_max_epi16(
-                _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i)), zero), max_qa);
-            __m256i v1 = _mm256_min_epi16(_mm256_max_epi16(
-                _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16)), zero), max_qa);
-            __m256i packed = _mm256_packus_epi16(v0, v1);
-            packed = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
-            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+        if (use_screlu) {
+            // SCReLU: exact integer (v * v + v) >> 7 maps [0..127] -> [0..127] with zero overflow
+            for (int i = 0; i < width; i += 32) {
+                __m256i v0 = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i)), zero), max_qa);
+                __m256i v1 = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16)), zero), max_qa);
+                v0 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v0, v0), v0), 7);
+                v1 = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(v1, v1), v1), 7);
+                __m256i packed = _mm256_packus_epi16(v0, v1);
+                packed = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+            }
+        } else {
+            for (int i = 0; i < width; i += 32) {
+                __m256i v0 = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i)), zero), max_qa);
+                __m256i v1 = _mm256_min_epi16(_mm256_max_epi16(
+                    _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16)), zero), max_qa);
+                __m256i packed = _mm256_packus_epi16(v0, v1);
+                packed = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+                _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), packed);
+            }
         }
     };
     pack_half(us_acc, h1_u8);
     pack_half(them_acc, h1_u8 + width);
 #else
     for (int i = 0; i < width; ++i) {
-        h1_u8[i] = static_cast<uint8_t>(std::clamp<int16_t>(us_acc[i], 0, NnueNetwork::QA));
-        h1_u8[width + i] = static_cast<uint8_t>(std::clamp<int16_t>(them_acc[i], 0, NnueNetwork::QA));
+        int32_t vu = std::clamp<int16_t>(us_acc[i], 0, NnueNetwork::QA);
+        int32_t vt = std::clamp<int16_t>(them_acc[i], 0, NnueNetwork::QA);
+        if (use_screlu) {
+            vu = (vu * vu + vu) >> 7;
+            vt = (vt * vt + vt) >> 7;
+        }
+        h1_u8[i] = static_cast<uint8_t>(vu);
+        h1_u8[width + i] = static_cast<uint8_t>(vt);
     }
 #endif
 
-    const int hidx = (net_->version == 5)
-                         ? std::clamp(phase_bucket, 0, NnueNetwork::V5_OUT_BUCKETS - 1)
+    const int hidx = (net_->version >= 5)
+                         ? std::clamp(phase_bucket, 0, NnueNetwork::V6_OUT_BUCKETS - 1)
                          : 0;
     const NnueNetwork::OutputHead& hd = net_->heads[static_cast<size_t>(hidx)];
     int32_t out_sum = hd.l2_bias;
 
-    if (net_->version == 5) {
+    if (net_->version == 6) {
+        // SHOGINN6: 768 (SCReLU) -> 32 -> 32 -> 1 on phase-selected head
+        alignas(32) uint8_t h2_u8[NnueNetwork::H2];
+        for (int j = 0; j < NnueNetwork::H2; j += 4) {
+            int32_t sums[4];
+            matvec4_u8_i8<2 * NnueNetwork::V6_H1>(
+                h1_u8,
+                hd.l1_weights[j].data(), hd.l1_weights[j + 1].data(),
+                hd.l1_weights[j + 2].data(), hd.l1_weights[j + 3].data(),
+                sums);
+            for (int r = 0; r < 4; ++r) {
+                const int32_t s = hd.l1_bias[j + r] + sums[r];
+                h2_u8[j + r] = static_cast<uint8_t>(std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA));
+            }
+        }
+        for (int k = 0; k < NnueNetwork::H3; k += 4) {
+            int32_t sums[4];
+            matvec4_u8_i8<NnueNetwork::H2>(
+                h2_u8,
+                hd.l2_weights_hidden[k].data(), hd.l2_weights_hidden[k + 1].data(),
+                hd.l2_weights_hidden[k + 2].data(), hd.l2_weights_hidden[k + 3].data(),
+                sums);
+            for (int r = 0; r < 4; ++r) {
+                const int32_t s = hd.l2_bias_hidden[k + r] + sums[r];
+                const int32_t act = std::clamp<int32_t>(s >> 6, 0, NnueNetwork::QA);
+                out_sum += act * static_cast<int32_t>(hd.l2_weights[k + r]);
+            }
+        }
+    } else if (net_->version == 5) {
         // SHOGINN5: 1024 -> 32 -> 32 -> 1 on phase-selected head
         alignas(32) uint8_t h2_u8[NnueNetwork::H2];
         for (int j = 0; j < NnueNetwork::H2; j += 4) {
@@ -1015,13 +1145,20 @@ Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
 
     const Color stm = pos.side_to_move();
     const int width = net_->h1;
+    const bool use_screlu = (net_->version == 6);
     uint8_t h1_u8[2 * NnueNetwork::H1_MAX];
     for (int i = 0; i < width; ++i) {
-        h1_u8[i] = static_cast<uint8_t>(std::clamp<int16_t>(acc.v[stm][i], 0, NnueNetwork::QA));
-        h1_u8[width + i] = static_cast<uint8_t>(std::clamp<int16_t>(acc.v[~stm][i], 0, NnueNetwork::QA));
+        int32_t vu = std::clamp<int16_t>(acc.v[stm][i], 0, NnueNetwork::QA);
+        int32_t vt = std::clamp<int16_t>(acc.v[~stm][i], 0, NnueNetwork::QA);
+        if (use_screlu) {
+            vu = (vu * vu + vu) >> 7;
+            vt = (vt * vt + vt) >> 7;
+        }
+        h1_u8[i] = static_cast<uint8_t>(vu);
+        h1_u8[width + i] = static_cast<uint8_t>(vt);
     }
 
-    const int hidx = (net_->version == 5) ? NnueNetwork::v5_phase_bucket(pos) : 0;
+    const int hidx = (net_->version >= 5) ? NnueNetwork::v5_phase_bucket(pos) : 0;
     const NnueNetwork::OutputHead& hd = net_->heads[static_cast<size_t>(hidx)];
     int32_t out_sum = hd.l2_bias;
 
@@ -1059,23 +1196,26 @@ Score NnueEvaluator::forward_scalar_debug(const Position& pos) const {
 }
 
 Score NnueEvaluator::evaluate(const Position& pos) const {
-    static const MaterialEvaluator base_material;
-    const Score mat = base_material.evaluate(pos);
     if (!is_loaded()) {
-        return mat;
+        static const MaterialEvaluator base_material;
+        return base_material.evaluate(pos);
     }
 
-    const int phase_b = (net_->version == 5) ? NnueNetwork::v5_phase_bucket(pos) : 0;
-    Score residual = 0;
     if (top_ >= 0 && stack_[top_].piece_key == piece_only_key(pos)) {
+        const Accumulator& acc = stack_[top_];
         ensure_computed(pos);
-        residual = forward_from_accumulator(stack_[top_], pos.side_to_move(), phase_b);
-    } else {
-        Accumulator tmp;
-        refresh_accumulator(pos, tmp);
-        residual = forward_from_accumulator(tmp, pos.side_to_move(), phase_b);
+        const Color stm = pos.side_to_move();
+        const Score mat = (stm == BLACK) ? acc.material_black : -acc.material_black;
+        const int phase_b = (net_->version >= 5) ? v5_phase_bucket_from_progress(acc.phase_progress) : 0;
+        return mat + forward_from_accumulator(acc, stm, phase_b);
     }
-    return mat + residual;
+
+    Accumulator tmp;
+    refresh_accumulator(pos, tmp);
+    const Color stm = pos.side_to_move();
+    const Score mat = (stm == BLACK) ? tmp.material_black : -tmp.material_black;
+    const int phase_b = (net_->version >= 5) ? v5_phase_bucket_from_progress(tmp.phase_progress) : 0;
+    return mat + forward_from_accumulator(tmp, stm, phase_b);
 }
 
 } // namespace shogi

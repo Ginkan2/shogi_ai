@@ -60,7 +60,25 @@ struct TrainStats {
     double elapsed_sec = 0.0;
 };
 
+struct RescoreConfig {
+    std::string input_path;
+    std::string output_path;
+    int threads = 16;
+    uint64_t nodes = 40000;
+    std::string evaluator_name = "nnue";
+    std::string eval_file;
+    bool drop_tactical = true; // Drop positions where stronger engine prefers capture/promo or finds mate
+};
+
+struct RescoreStats {
+    uint64_t samples_read = 0;
+    uint64_t samples_written = 0;
+    uint64_t samples_dropped = 0;
+    double elapsed_sec = 0.0;
+};
+
 SelfPlayStats run_selfplay(const SelfPlayConfig& cfg);
+RescoreStats run_rescore(const RescoreConfig& cfg);
 TrainStats run_nnue_training(const TrainConfig& cfg);
 
 } // namespace shogi

@@ -169,6 +169,27 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (cmd == "rescore") {
+        shogi::RescoreConfig cfg;
+        for (int i = 2; i + 1 < argc; i += 2) {
+            const std::string k = argv[i];
+            const std::string v = argv[i + 1];
+            if (k == "--in") cfg.input_path = v;
+            else if (k == "--out") cfg.output_path = v;
+            else if (k == "--threads") cfg.threads = std::stoi(v);
+            else if (k == "--nodes") cfg.nodes = std::stoull(v);
+            else if (k == "--evaluator") cfg.evaluator_name = v;
+            else if (k == "--eval-file") cfg.eval_file = v;
+            else if (k == "--drop-tactical") cfg.drop_tactical = (v != "0" && v != "false");
+        }
+        if (cfg.input_path.empty() || cfg.output_path.empty()) {
+            std::cerr << "Error: --in <old.tsv> and --out <rescored.tsv> are required\n";
+            return 1;
+        }
+        shogi::run_rescore(cfg);
+        return 0;
+    }
+
     if (cmd == "train-nnue") {
         shogi::TrainConfig cfg;
         for (int i = 2; i + 1 < argc; i += 2) {

@@ -1165,6 +1165,10 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
 
     Move prev_best = Move::none();
     Score prev_score = 0;
+    bool prev_score_valid = false;
+    int stable_iters = 0;
+    Move last_iter_best = Move::none();
+    const bool smart_clock = (limits.has_clock && limits.movetime_ms == 0 && !limits.infinite);
 
     for (int d = 1; d <= target_depth; ++d) {
         main_w.seldepth = 0;
@@ -1205,11 +1209,18 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
         flush_nodes(main_w);
         const uint64_t total_n = shared_nodes_.load(std::memory_order_relaxed);
 
+        const Score last_score = prev_score;
         if (main_w.pv_len_[0] > 0) {
             result.best_move = main_w.pv_table_[0][0];
             result.ponder_move = (main_w.pv_len_[0] > 1) ? main_w.pv_table_[0][1] : Move::none();
             result.pv.assign(main_w.pv_table_[0].begin(), main_w.pv_table_[0].begin() + main_w.pv_len_[0]);
             prev_best = result.best_move;
+            if (result.best_move == last_iter_best) {
+                ++stable_iters;
+            } else {
+                stable_iters = 1;
+                last_iter_best = result.best_move;
+            }
         }
         prev_score = score;
         result.score = score;
@@ -1241,9 +1252,20 @@ SearchResult AlphaBetaSearcher::search(Position& pos,
             break;
         }
 
-        if (!is_pondering_ && soft_time_limit_ms_ > 0 && elapsed_ms() >= soft_time_limit_ms_) {
-            break;
+        if (!is_pondering_ && soft_time_limit_ms_ > 0) {
+            int64_t eff_soft = soft_time_limit_ms_;
+            if (smart_clock && d >= 6) {
+                if (prev_score_valid && !is_mate_score(last_score) && score <= last_score - 50) {
+                    eff_soft = std::min(hard_time_limit_ms_, (soft_time_limit_ms_ * 160) / 100);
+                } else if (stable_iters >= 4) {
+                    eff_soft = (soft_time_limit_ms_ * 70) / 100;
+                }
+            }
+            if (elapsed_ms() >= eff_soft) {
+                break;
+            }
         }
+        prev_score_valid = true;
     }
 
     // Signal all Lazy SMP helper threads to stop and join cleanly

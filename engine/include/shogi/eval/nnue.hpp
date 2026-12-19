@@ -11,7 +11,8 @@
 namespace shogi {
 
 // Dual-Perspective Material-Residual Shogi NNUE supporting:
-//   - SHOGINN5 (Endgame-Sharpened HalfKP + 8 Phase Heads): (81 * 1939) -> 512x2 -> [8x (32 -> 32 -> 1)]
+//   - SHOGINN6 (SCReLU 384x2 + 4 Phase Heads + Sep G/+P):  (81 * 1939) -> 384x2 (SCReLU) -> 4x(32 -> 32 -> 1)
+//   - SHOGINN5 (CReLU 256x2 + 4 Phase Heads + Sep G/+P):   (81 * 1939) -> 256x2 -> 4x(32 -> 32 -> 1)
 //   - SHOGINN4 (HalfKP + Enemy King):                      (81 * 1615) -> 256x2 -> 32 -> 32 -> 1
 //   - SHOGINN3 (legacy 3x3 King-Bucketed):                 (9 * 2344)  -> 128x2 -> 32 -> 1
 // 100% pure-integer AVX2 / AVX-VNNI forward pass with zero heap allocation in incremental updates.
@@ -42,16 +43,24 @@ struct NnueNetwork {
     static constexpr int V5_H1 = 256;
     static constexpr int V5_OUT_BUCKETS = 4;
 
+    // --- SHOGINN6 (SCReLU 256x2 + separated Gold/Tokin/Promoted + 4 balanced phase output heads) ---
+    static constexpr int V6_BOARD_FEATS = V5_BOARD_FEATS; // 1863
+    static constexpr int V6_BASE_DIM = V5_BASE_DIM;       // 1939
+    static constexpr int V6_BUCKETS = V5_BUCKETS;         // 81
+    static constexpr int V6_INPUT_DIM = V5_INPUT_DIM;     // 157059
+    static constexpr int V6_H1 = 256;                     // Same high NPS as v5, SCReLU nonlinearity
+    static constexpr int V6_OUT_BUCKETS = 4;
+
     // Shared upper-layer widths and max capacities
-    static constexpr int H1_MAX = V5_H1; // 256
+    static constexpr int H1_MAX = V6_H1; // 256
     static constexpr int H2 = 32;
     static constexpr int H3 = 32;
 
-    // Aliases pointing to latest v5 defaults
-    static constexpr int BASE_DIM = V5_BASE_DIM;
-    static constexpr int NUM_BUCKETS = V5_BUCKETS;
-    static constexpr int INPUT_DIM = V5_INPUT_DIM;
-    static constexpr int H1 = V5_H1;
+    // Aliases pointing to latest v6 defaults
+    static constexpr int BASE_DIM = V6_BASE_DIM;
+    static constexpr int NUM_BUCKETS = V6_BUCKETS;
+    static constexpr int INPUT_DIM = V6_INPUT_DIM;
+    static constexpr int H1 = V6_H1;
 
     // Pure-integer quantization constants (guaranteed overflow-free in maddubs/dpbusd)
     static constexpr int16_t QA = 127; // ClippedReLU activation range [0, 127] (uint8_t)
@@ -68,23 +77,23 @@ struct NnueNetwork {
         int32_t l2_bias = 0;
     };
 
-    uint32_t version = 5; // 3 = SHOGINN3, 4 = SHOGINN4, 5 = SHOGINN5
-    int h1 = V5_H1;
-    int num_buckets = V5_BUCKETS;
-    int base_dim = V5_BASE_DIM;
-    int num_out_buckets = V5_OUT_BUCKETS;
+    uint32_t version = 6; // 3 = SHOGINN3, 4 = SHOGINN4, 5 = SHOGINN5, 6 = SHOGINN6 (SCReLU 384x2)
+    int h1 = V6_H1;
+    int num_buckets = V6_BUCKETS;
+    int base_dim = V6_BASE_DIM;
+    int num_out_buckets = V6_OUT_BUCKETS;
 
     // Feature Transformer: (num_buckets * base_dim) * h1 int16 weights + bias
     std::vector<int16_t> ft_weights;
     alignas(32) std::array<int16_t, H1_MAX> ft_bias{};
 
-    // Phase-specialized output heads (size = 1 for v3/v4, size = 8 for v5)
+    // Phase-specialized output heads (size = 1 for v3/v4, size = 4 for v5/v6)
     std::vector<OutputHead> heads;
 
     bool loaded = false;
 
-    explicit NnueNetwork(uint32_t ver = 5);
-    void init_zero(uint32_t ver = 5);
+    explicit NnueNetwork(uint32_t ver = 6);
+    void init_zero(uint32_t ver = 6);
     bool save(const std::string& path) const;
     bool load(const std::string& path);
 
@@ -143,6 +152,8 @@ private:
         alignas(32) std::array<int16_t, NnueNetwork::H1_MAX> v[COLOR_NB];
         int bucket[COLOR_NB] = {0, 0};
         Key piece_key = 0;
+        Score material_black = 0;
+        int16_t phase_progress = 0;
         bool computed[COLOR_NB] = {false, false};
         Move dirty_move = Move::none();
         Color dirty_us = BLACK;

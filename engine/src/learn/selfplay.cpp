@@ -329,4 +329,152 @@ SelfPlayStats run_selfplay(const SelfPlayConfig& cfg) {
     return stats;
 }
 
+RescoreStats run_rescore(const RescoreConfig& cfg) {
+    const auto t0 = std::chrono::steady_clock::now();
+    RescoreStats stats;
+
+    std::ifstream ifs(cfg.input_path);
+    if (!ifs) {
+        std::cerr << "Error: cannot open input file: " << cfg.input_path << '\n';
+        return stats;
+    }
+
+    struct InputLine {
+        std::string sfen;
+        std::string result_str;
+    };
+    std::vector<InputLine> rows;
+    rows.reserve(1200000);
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const size_t t1 = line.find('\t');
+        if (t1 == std::string::npos) continue;
+        const size_t t2 = line.find('\t', t1 + 1);
+        if (t2 == std::string::npos) continue;
+        std::string res_s = line.substr(t2 + 1);
+        while (!res_s.empty() && (res_s.back() == '\r' || res_s.back() == '\n' || res_s.back() == ' ')) {
+            res_s.pop_back();
+        }
+        rows.push_back(InputLine{line.substr(0, t1), std::move(res_s)});
+    }
+    stats.samples_read = rows.size();
+    if (rows.empty()) {
+        return stats;
+    }
+
+    std::ofstream ofs(cfg.output_path, std::ios::out | std::ios::trunc);
+    if (!ofs) {
+        std::cerr << "Error: cannot open output file: " << cfg.output_path << '\n';
+        return stats;
+    }
+
+    const int num_threads = std::max(1, std::min<int>(cfg.threads, 32));
+    constexpr size_t CHUNK_SIZE = 256;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<uint64_t> done_cnt{0};
+    std::atomic<uint64_t> written_cnt{0};
+    std::atomic<uint64_t> dropped_cnt{0};
+    std::mutex io_mutex;
+
+    std::cout << "[Rescore] Loaded " << rows.size() << " positions | threads=" << num_threads
+              << " | nodes=" << cfg.nodes << " | drop_tactical=" << (cfg.drop_tactical ? 1 : 0)
+              << " | eval=" << cfg.eval_file << '\n'
+              << std::flush;
+
+    auto worker = [&]() {
+        auto eval = create_evaluator(cfg.evaluator_name);
+        if (!eval) eval = create_evaluator("pst");
+        if (!cfg.eval_file.empty()) {
+            eval->load_weights(cfg.eval_file);
+        }
+
+        AlphaBetaSearcher searcher;
+        SearchConfig scfg;
+        scfg.hash_mb = 16;
+        scfg.mate_solver_nodes = 2000;
+
+        SearchLimits limits;
+        limits.nodes = std::max<uint64_t>(1000, cfg.nodes);
+        std::atomic<bool> stop_flag{false};
+
+        Position pos;
+        StateInfo st;
+        std::string out_buf;
+        out_buf.reserve(CHUNK_SIZE * 96);
+
+        while (true) {
+            const size_t start = next_idx.fetch_add(CHUNK_SIZE, std::memory_order_relaxed);
+            if (start >= rows.size()) break;
+            const size_t end = std::min(rows.size(), start + CHUNK_SIZE);
+
+            searcher.clear();
+            out_buf.clear();
+            uint64_t local_written = 0;
+            uint64_t local_dropped = 0;
+
+            for (size_t i = start; i < end; ++i) {
+                if (!pos.set_sfen(rows[i].sfen, st) || pos.in_check()) {
+                    ++local_dropped;
+                    continue;
+                }
+                const SearchResult res = searcher.search(pos, *eval, limits, scfg, stop_flag, nullptr);
+                if (res.best_move.is_none() || is_mate_score(res.score)) {
+                    ++local_dropped;
+                    continue;
+                }
+                if (cfg.drop_tactical && (res.best_move.is_capture() || res.best_move.is_promote())) {
+                    ++local_dropped;
+                    continue;
+                }
+                const Score clamped = std::clamp<Score>(res.score, -2500, 2500);
+                out_buf += rows[i].sfen;
+                out_buf.push_back('\t');
+                out_buf += std::to_string(clamped);
+                out_buf.push_back('\t');
+                out_buf += rows[i].result_str;
+                out_buf.push_back('\n');
+                ++local_written;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(io_mutex);
+                if (!out_buf.empty()) {
+                    ofs.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+                }
+            }
+
+            const uint64_t prev_done = done_cnt.fetch_add(end - start, std::memory_order_relaxed);
+            const uint64_t cur_done = prev_done + (end - start);
+            written_cnt.fetch_add(local_written, std::memory_order_relaxed);
+            dropped_cnt.fetch_add(local_dropped, std::memory_order_relaxed);
+
+            const uint64_t step = std::max<uint64_t>(1, rows.size() / 20);
+            if ((prev_done / step) != (cur_done / step) || cur_done == rows.size()) {
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const double pct = 100.0 * static_cast<double>(cur_done) / static_cast<double>(rows.size());
+                std::lock_guard<std::mutex> lk(io_mutex);
+                std::cout << "[Rescore] " << cur_done << "/" << rows.size()
+                          << " (" << std::fixed << std::setprecision(1) << pct << "%)"
+                          << " | kept=" << written_cnt.load() << " dropped=" << dropped_cnt.load()
+                          << " | " << sec << "s\n"
+                          << std::flush;
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(num_threads));
+    for (int t = 0; t < num_threads; ++t) {
+        pool.emplace_back(worker);
+    }
+    for (auto& th : pool) th.join();
+
+    ofs.flush();
+    stats.samples_written = written_cnt.load();
+    stats.samples_dropped = dropped_cnt.load();
+    stats.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return stats;
+}
+
 } // namespace shogi
