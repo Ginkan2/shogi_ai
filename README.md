@@ -171,6 +171,7 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   - `perft(6)` = `547,581,517` nodes（約 3.59秒 / **約 1.52 億 NPS**）
 - **探索ベンチマーク（250ms/局面）:**
   - `AlphaBeta`（1T）+ `O(1) 差分 PST`: **約 4.89M NPS** / 平均到達深さ **9.20**（複雑中終盤 +2.0 手） / 戦術・詰み **4/4 (100%)**
+  - `AlphaBeta`（1T）+ O(1) 差分駒得/フェーズ＋AVX2 レジスタタイル最適化 **`SHOGINN5` (`shogi_v16_shoginn5.nnue`)**: **約 1.66M NPS（終盤 2.03M NPS）** / 平均到達深さ **8.70（sel 17.70）** / 戦術・詰み **4/4 (100%)**
   - `AlphaBeta`（1T）+ `int8` AVX-VNNI **HalfKP NNUE (`shogi_v9_halfkp.nnue`, `SHOGINN4`)**: **約 2.13M NPS（終盤 2.70M NPS）** / 平均到達深さ **8.90（sel 16.50）** / 戦術・詰み **4/4 (100%)**
   - `AlphaBeta`（**8T Lazy SMP**）+ **HalfKP NNUE (`shogi_v9_halfkp.nnue`)**: **約 11.63M NPS（最大 13.40M NPS）** / 平均到達深さ **9.80（sel 17.10）** / 戦術・詰み **4/4 (100%)**
   - `AlphaBeta`（1T / 8T / 16T）+ 旧 `SHOGINN3` (`shogi_v6_gen4.nnue`): **3.02M / 16.95M / 21.84M NPS**
@@ -188,12 +189,14 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   | `HalfKP_v11` (Gen7) | 自然序盤＋重み `4.0x` (15k) | 47.0 ± 6.0 cp | 27.8 cp | 52.5 cp | 63.1 cp | 17.2% | 41.8% | vs `v9`: `Δ=-8.9 ± 6.5 cp` (`0.0069` / `0.0004`) | `experiments/opening_suisho5_HalfKP_v11.json` (`14b004f`) |
   | `HalfKP_v12` (Gen8) | 深探索25k 2万局＋`3.5x` (15k) | 42.5 ± 5.3 cp | 23.2 cp | 41.2 cp | 65.5 cp | 15.4% | 44.6% | vs `v11`: `Δ=-4.5 ± 5.6 cp` (`0.116` / `0.096`) | `experiments/opening_suisho5_HalfKP_v12_clean.json` (`3f1add9`) |
   | `HalfKP_v13` (Gen9) | 純自然308万局（Gen7-9・30k）単体 (15k) | 43.0 ± 6.3 cp | 23.3 cp | 41.1 cp | 67.1 cp | 14.1% | 43.2% | vs `v9`: `Δ=-12.9 ± 6.4 cp` (`0.0001` / `<0.0001`) | `experiments/opening_suisho5_HalfKP_v13.json` (`3f1add9`) |
-  | **`SHOGINN5_v15` (Gen10)** | **全純自然436万局＋`SearchV3`・定跡なし (15k)** | **39.5 ± 6.0 cp** | **20.9 cp** | **40.1 cp** | **59.8 cp** | **13.3%** (`1–10: 6.4%`) | 41.7% | **vs `v13`: `Δ=-3.5 ± 5.8 cp` (`0.236` / `0.104`)** | `experiments/opening_suisho5_v15_all436m_15k.json` (`bf5d522`) |
-  | **`HalfKP_v13 + Big Book`** | **上記＋10万局定跡43,198局面 (15k)** | **31.5 ± 5.8 cp** | **14.0 cp** | **28.3 cp** | **54.4 cp** | **10.0%** (`1–10: 4.7%`) | **49.5%** | **vs `v9`: `Δ=-24.4 ± 6.8 cp` (`<0.0001` / `<0.0001`)** | `experiments/opening_suisho5_HalfKP_v13_Book.json` (`3f1add9`) |
+  | `SHOGINN5_v15` (Gen10) | 全純自然436万局＋`SearchV3`・定跡なし (15k) | 39.5 ± 6.0 cp | 20.9 cp | 40.1 cp | 59.8 cp | 13.3% (`1–10: 6.4%`) | 41.7% | vs `v13`: `Δ=-3.5 ± 5.8 cp` (`0.236` / `0.104`) | `experiments/opening_suisho5_v15_all436m_15k.json` (`bf5d522`) |
+  | **`SHOGINN5_v16` (Gen11)** | **100% `SearchV3 40–45k` 441万局・定跡なし (15k)** | **38.3 ± 6.0 cp** | **18.9 cp** | **37.3 cp** | 61.2 cp | **12.5%** (`1–10: 6.1%`) | **42.3%** | vs `v15`: `Δ=-1.2 ± 5.3 cp` (`0.664` / `0.909`) | `experiments/opening_suisho5_SHOGINN5_v16_15k.json` (`13915e0`) |
+  | `HalfKP_v13 + Big Book` | 上記＋10万局定跡43,198局面 (15k) | 31.5 ± 5.8 cp | 14.0 cp | 28.3 cp | 54.4 cp | 10.0% (`1–10: 4.7%`) | 49.5% | vs `v9`: `Δ=-24.4 ± 6.8 cp` (`<0.0001` / `<0.0001`) | `experiments/opening_suisho5_HalfKP_v13_Book.json` (`3f1add9`) |
   | `HalfKP_v11` (100ms) | 実戦時間条件・定跡なし (100ms) | 41.9 ± 5.1 cp | 25.1 cp | 42.9 cp | 59.9 cp | 14.7% | 38.0% | — | `experiments/opening_suisho5_HalfKP_v11_100ms.json` (`b3d70af`) |
   | `HalfKP_v13` (100ms) | 純自然308万局・定跡なし (100ms) | 36.0 ± 4.8 cp | 21.2 cp | 35.6 cp | 53.1 cp | 12.8% | 39.1% | vs `v11_100ms`: `Δ=-5.9 ± 3.8 cp` (`0.0025` / `0.0022`) | `experiments/opening_suisho5_HalfKP_v13_100ms.json` (`3f1add9`) |
   | `HalfKP_v13 + Big Book` (100ms) | 純自然308万局＋10万局定跡 (100ms) | 25.9 ± 4.2 cp | 11.3 cp | 25.0 cp | 43.2 cp | 8.4% (`1–10: 3.6%`) | 49.0% | vs `v13_100ms`: `Δ=-10.1 ± 3.1 cp` (`<0.0001` / `<0.0001`) | `experiments/opening_suisho5_HalfKP_v13_Book_100ms.json` (`3f1add9`) |
-  | **`SHOGINN5_v15 + Big Book` (100ms)** | **全純自然436万局＋`SearchV3`＋10万局定跡 (100ms)** | **26.0 ± 4.2 cp** | **11.3 cp** | 26.7 cp | **41.8 cp** | 9.3% (`1–10: 3.6%`) | 48.1% | vs `v13_Book_100ms`: `Δ=+0.1 ± 4.0 cp` (`0.957` / `0.916`) | `experiments/opening_suisho5_SHOGINN5_v15_Book_100ms.json` (`bf5d522`) |
+  | `SHOGINN5_v15 + Big Book` (100ms) | 全純自然436万局＋`SearchV3`＋10万局定跡 (100ms) | 26.0 ± 4.2 cp | 11.3 cp | 26.7 cp | 41.8 cp | 9.3% (`1–10: 3.6%`) | 48.1% | vs `v13_Book_100ms`: `Δ=+0.1 ± 4.0 cp` (`0.957` / `0.916`) | `experiments/opening_suisho5_SHOGINN5_v15_Book_100ms.json` (`bf5d522`) |
+  | **`SHOGINN5_v16 + Big Book` (100ms)** | **100% `SearchV3 40–45k` 441万局＋10万局定跡 (100ms)** | **25.0 ± 4.8 cp** | 11.7 cp | **21.1 cp** | 44.0 cp | **8.2%** (`1–10: 3.9%`) | **50.3%** | **vs `v15_Book`: `W-p=0.0332` / Exact `+2.7pp` (`p=0.0210`)** | `experiments/opening_suisho5_SHOGINN5_v16_Book_100ms.json` (`13915e0`) |
 
 - **中終盤精度評価（やねうら王＋水匠5 審判・実戦 Floodgate 150局・41〜110手目 全1,000局面・クリーンコミット・学習非重複）:**
   - スイート：`data/suites/floodgate_midend_eval.json`（2025年12月・90手以上の実戦150局から41〜110手目の1,000局面を抽出）
@@ -202,9 +205,11 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
   | `HalfKP_v13` (Before) | `BaseSearch` (15k) | 155.2 ± 16.6 cp | 105.8 cp | 155.2 cp | 199.2 cp | 35.1% | 40.1% | 基準 (15k) | `experiments/midend_suisho5_HalfKP_v13_15k.json` (`8e8cdb7`) |
   | `HalfKP_v13` + `SearchV3` | `SearchV3` (15k) | 146.2 ± 15.2 cp | 107.0 cp | 149.9 cp | 176.9 cp | 35.1% | 40.2% | vs `v13`: `Δ=-9.0 ± 10.4 cp` (`0.090` / `0.234`) | `experiments/midend_suisho5_HalfKP_v13_SearchV3_15k.json` (`0314d98`) |
-  | **`SHOGINN5_v15` (Gen10)** | **`SearchV3` + 436万局 (15k)** | **140.1 ± 15.1 cp** | **98.7 cp** | **143.1 cp** | **173.8 cp** | **34.5%** | **40.5%** | **vs `v13`: `Δ=-15.0 ± 14.8 cp` (`0.0457` / `0.156`)** | `experiments/midend_suisho5_v15_all436m_15k.json` (`bf5d522`) |
+  | `SHOGINN5_v15` (Gen10) | `SearchV3` + 436万局 (15k) | 140.1 ± 15.1 cp | 98.7 cp | 143.1 cp | 173.8 cp | 34.5% | 40.5% | vs `v13`: `Δ=-15.0 ± 14.8 cp` (`0.0457` / `0.156`) | `experiments/midend_suisho5_v15_all436m_15k.json` (`bf5d522`) |
+  | `SHOGINN5_v16` (Gen11) | 100% `SearchV3 40–45k` 441万局 (15k) | 143.8 ± 15.1 cp | **97.0 cp** | 153.4 cp | 174.5 cp | 35.6% | 39.2% | vs `v15`: `Δ=+3.6 ± 13.6 cp` (`0.600` / `0.405`) | `experiments/midend_suisho5_SHOGINN5_v16_15k.json` (`13915e0`) |
   | `HalfKP_v13` (Before) | `BaseSearch` (100ms) | 117.1 ± 13.3 cp | 70.6 cp | 121.6 cp | 153.5 cp | 30.2% | 46.1% | 基準 (100ms) | `experiments/midend_suisho5_HalfKP_v13_100ms.json` (`8e8cdb7`) |
-  | **`SHOGINN5_v15` (Gen10)** | **`SearchV3` + 436万局 (100ms)** | **112.0 ± 12.6 cp** | 78.6 cp | **114.0 cp** | **139.5 cp** | 31.2% | 43.6% | **終盤86–110: `Δ=-14.0 cp` (`153.5 -> 139.5 cp`)** | `experiments/midend_suisho5_SHOGINN5_v15_100ms.json` (`bf5d522`) |
+  | `SHOGINN5_v15` (Gen10) | `SearchV3` + 436万局 (100ms) | 112.0 ± 12.6 cp | 78.6 cp | 114.0 cp | 139.5 cp | 31.2% | 43.6% | 終盤86–110: `Δ=-14.0 cp` (`153.5 -> 139.5 cp`) | `experiments/midend_suisho5_SHOGINN5_v15_100ms.json` (`bf5d522`) |
+  | **`SHOGINN5_v16` (Gen11)** | **100% `SearchV3 40–45k` 441万局 (100ms)** | 115.0 ± 12.8 cp | 84.7 cp | 117.7 cp | **139.1 cp** | **31.1%** | **43.7%** | **終盤86–110: `139.1 cp` / 水匠5 Top-1 `44.4%`** | `experiments/midend_suisho5_SHOGINN5_v16_100ms.json` (`13915e0`) |
 
 - **強さ検証（公式 Pentanomial 凍結アンカーガントレット・クリーンコミット・全ログ `experiments/` 保存済み）:**
   - **実戦 Floodgate 500局面集（`data/openings/floodgate_500.sfen`、2025年12月・学習非重複・凍結アンカーバイナリ `tools/anchors/shogi_engine_anchor`・`UseSearchV2=false`・1手100ms・1T）:**
@@ -213,10 +218,19 @@ echo "$(pwd)/tools" > "$(.venv/bin/python -c 'import site; print(site.getsitepac
   | :--- | :--- | :--- | :--- | :--- |
   | `HalfKP_v11` (`shogi_v11_halfkp.nnue`, `BaseSearch`) | 88.5% (`+354.5 ± 73.3`) `Penta=[0,0,23,0,77]` | 83.0% (`+275.5 ± 68.6`) `Penta=[4,0,26,0,70]` | 71.9% (`+163.0 ± 37.3`, 400局) `Penta=[13,3,82,0,102]` | `experiments/gauntlet_clean_floodgate_HalfKP_v11/`, `experiments/gauntlet_clean_floodgate_HalfKP_v11_vs_gen4/` (`14b004f`) |
   | `HalfKP_v13` (`shogi_v13_halfkp.nnue`, `BaseSearch`, 308万局) | 91.8% (`+418.5 ± 95.5`) `Penta=[1,0,14,1,84]` | 86.8% (`+326.4 ± 77.6`) `Penta=[3,0,20,1,76]` | 81.9% (`+261.9 ± 44.8`, 400局) `Penta=[7,0,57,3,133]` | `experiments/gauntlet_clean_floodgate_HalfKP_v13/`, `experiments/gauntlet_clean_floodgate_HalfKP_v13_vs_gen4/` (`3f1add9`) |
-  | **`SHOGINN5_v15` (`shogi_v15_shoginn5.nnue`, `SearchV3`, 436万局)** | **98.5%** (`+726.9`, `+197 -3 =0`) `Penta=[0,0,3,0,97]` | **89.8%** (`+376.9 ± 77.7`, `+179 -20 =1`) `Penta=[0,0,20,1,79]` | **86.2%** (`+319.0 ± 50.3`, **400局**, `+344 -54 =2`) `Penta=[4,0,46,2,148]` | `experiments/gauntlet_clean_floodgate_SHOGINN5_v15/`, `experiments/gauntlet_clean_floodgate_SHOGINN5_v15_vs_gen4/` (`bf5d522`) |
+  | `SHOGINN5_v15` (`shogi_v15_shoginn5.nnue`, `SearchV3`, 436万局) | 98.5% (`+726.9`, `+197 -3 =0`) `Penta=[0,0,3,0,97]` | 89.8% (`+376.9 ± 77.7`, `+179 -20 =1`) `Penta=[0,0,20,1,79]` | 86.2% (`+319.0 ± 50.3`, 400局, `+344 -54 =2`) `Penta=[4,0,46,2,148]` | `experiments/gauntlet_clean_floodgate_SHOGINN5_v15/`, `experiments/gauntlet_clean_floodgate_SHOGINN5_v15_vs_gen4/` (`bf5d522`) |
+  | **`SHOGINN5_v16` (`shogi_v16_shoginn5.nnue`, `SearchV3`, 100% V3 441万局)** | **98.0%** (`+676.1`, `+196 -4 =0`) `Penta=[0,0,4,0,96]` | **92.5%** (`+436.4 ± 94.4`, `+185 -15 =0`) `Penta=[0,0,15,0,85]` | **92.2%** (`+430.3 ± 62.4`, **400局**, `+368 -30 =2`) `Penta=[0,0,30,2,168]` | `experiments/gauntlet_clean_floodgate_SHOGINN5_v16/`, `experiments/gauntlet_clean_floodgate_SHOGINN5_v16_vs_gen4/` (`13915e0`) |
 
   - 直接比較（`floodgate_500.sfen` / クリーンコミット / 各200局・100ペア）:
+    - **`SHOGINN5_v16` (100% `SearchV3 40–45k` 441万局: `Gen8+9` 再評価＋`Gen10`＋`Gen11` 実戦中盤ミックス) vs `SHOGINN5_v15`（同一探索）**: **63.2%** (`+94.3 ± 52.4`, `+126 -73 =1`, `Penta=[15,1,42,0,42]`) — `experiments/match_clean_floodgate_v16_vs_v15/` (`13915e0`)
+    - `SHOGINN5_v16_pre` (`Gen8+9` 40k再評価＋`Gen10`・328万局) vs `SHOGINN5_v15`: **54.8%** (`+33.1 ± 52.2`, `+108 -89 =3`, `Penta=[24,1,40,2,33]`) — `experiments/match_clean_v16pre_vs_v15/` (`13915e0`)
     - **`SearchV3` vs `BaseSearch`（同一 `HalfKP_v13`・探索強化単体）**: **67.2%** (`+125.0 ± 45.7`, `+134 -65 =1`, `Penta=[6,0,53,1,40]`) — `experiments/match_clean_floodgate_search_v3_vs_base/` (`0314d98`)
+
+  - **外部基準キャリブレーション（`SHOGINN5_v16`・1T・100ms・定跡なし vs ノード制限 `YaneuraOu + Suisho5`・`FV_SCALE=24`・定跡なし・`floodgate_500.sfen` 各100局）:**
+    - vs `Suisho5 (NodesLimit=300)`: **92.0%** (`+92 -8 =0`, `Penta=[0,0,8,0,42]`, **`+424.3 ± 139.9 Elo`**) — `experiments/match_calib_v16_100ms_vs_suisho5_300/` (`13915e0`)
+    - vs `Suisho5 (NodesLimit=1000)`: **76.0%** (`+76 -24 =0`, `Penta=[1,0,22,0,27]`, **`+200.2 ± 72.9 Elo`**) — `experiments/match_calib_v16_100ms_vs_suisho5_1k/` (`13915e0`)
+    - vs `Suisho5 (NodesLimit=2000)`: **51.0%** (`+51 -49 =0`, `Penta=[13,0,23,0,14]`, **`+6.9 ± 71.8 Elo`**) — `experiments/match_calib_v16_100ms_vs_suisho5_2k/` (`13915e0`)
+    - vs `Suisho5 (NodesLimit=5000)`: **11.0%** (`+11 -89 =0`, `Penta=[39,0,11,0,0]`, **`-363.2 ± 111.8 Elo`**) — `experiments/match_calib_v16_100ms_vs_suisho5_5k/` (`13915e0`)
     - **`SHOGINN5_v15` (Gen10・436万局) vs `HalfKP_v13`（両方 `SearchV3`）**: **52.2%** (`+15.6 ± 45.5`, `+102 -93 =5`, `Penta=[18,5,52,0,25]`) — `experiments/match_clean_floodgate_v15_vs_v13/` (`bf5d522`)
     - **`SHOGINN5_v15 + SearchV3` vs `HalfKP_v13 + BaseSearch`（今回の総合進化）**: **74.5%** (`+186.2 ± 53.3`, `+148 -50 =2`, `Penta=[5,0,40,2,53]`) — `experiments/match_clean_floodgate_v15_v3_vs_v13_base/` (`bf5d522`)
     - `HalfKP_v13` (Gen9・30k 2万局) vs `HalfKP_v12` (Gen8): **59.8%** (`+68.6 ± 45.3`, `Penta=[12,1,55,0,32]`) — `experiments/match_clean_floodgate_v13_vs_v12/` (`3f1add9`)
